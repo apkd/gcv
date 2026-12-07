@@ -75,7 +75,13 @@ const PLATES: &[(&str, &str)] = &[
 ];
 
 impl Collector {
+    #[cfg(test)]
     pub fn scan(&mut self, text: &str) {
+        self.scan_at(text, 0);
+    }
+
+    /// Scan a line-aligned window at its byte offset in the decoded input.
+    pub fn scan_at(&mut self, text: &str, offset: usize) {
         let bytes = text.as_bytes();
         let mut start = 0;
         while start < bytes.len() {
@@ -93,7 +99,7 @@ impl Collector {
                 break;
             };
             let end = memchr::memchr(b'\n', &bytes[hit..]).map_or(bytes.len(), |n| hit + n);
-            if end >= self.body_offset {
+            if offset + end >= self.body_offset {
                 self.line(&text[start..end]);
             }
             start = end + 1;

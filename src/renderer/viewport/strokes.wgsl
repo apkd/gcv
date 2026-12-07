@@ -4,9 +4,11 @@ struct Camera {
 }
 @group(0) @binding(0) var<uniform> cam: Camera;
 @group(0) @binding(1) var<uniform> palette: array<vec4u, 384>;
+struct Origin { high: vec4f, low: vec4f }
+@group(1) @binding(0) var<uniform> page: Origin;
 
 fn eye(point: vec3f) -> vec3f {
-    let d = point - cam.center.xyz;
+    let d = ((page.high.xyz - cam.center.xyz) + (page.low.xyz - cam.origin.xyz)) + point;
     return vec3f(dot(d, cam.right.xyz), dot(d, cam.up.xyz), cam.center.w - dot(d, cam.back.xyz));
 }
 fn project(p: vec3f) -> vec3f {
@@ -27,26 +29,35 @@ struct Stroke {
 }
 @vertex fn stroke(@builtin(vertex_index) v: u32, @location(0) a: vec3f, @location(1) b: vec3f,
                   @location(2) lo: vec4u, @location(3) hi: vec4u) -> Stroke {
-    var start = eye(a);
-    var end = eye(b);
-    let near = cam.up.w;
-    if max(start.z, end.z) < near {
-        return Stroke(vec4f(2., 2., 0., 1.), vec4f(0.), vec2f(0.), vec2f(0.), vec2f(0.));
+    let rejected = Stroke(vec4f(2., 2., 0., 1.), vec4f(0.), vec2f(0.), vec2f(0.), vec2f(0.));
+    if hi.w == 255u { return rejected; }
+    let kind = hi.w & 127u;
+    var p: vec3f;
+    var q: vec3f;
+    if (hi.w & 128u) != 0u {
+        // CPU-clipped relative to this viewport; z contains its depth metric.
+        p = vec3f(a.xy, select(1. + a.z * cam.back.w, a.z * cam.up.w, cam.style.z != 0.));
+        q = vec3f(b.xy, select(1. + b.z * cam.back.w, b.z * cam.up.w, cam.style.z != 0.));
+    } else {
+        var start = eye(a);
+        var end = eye(b);
+        let near = cam.up.w;
+        if max(start.z, end.z) < near { return rejected; }
+        if min(start.z, end.z) < near {
+            var intersection = mix(start, end, (near - start.z) / (end.z - start.z));
+            intersection.z = near;
+            if start.z < near { start = intersection; } else { end = intersection; }
+        }
+        p = project(start);
+        q = project(end);
     }
-    if min(start.z, end.z) < near {
-        var intersection = mix(start, end, (near - start.z) / (end.z - start.z));
-        intersection.z = near;
-        if start.z < near { start = intersection; } else { end = intersection; }
-    }
-    var p = project(start);
-    var q = project(end);
     var width = cam.style.x;
     var color: vec4f;
     // Stroke kinds: opaque extrusion, support, travel, bed, axis label.
-    if hi.w >= 3u {
+    if kind >= 3u {
         color = vec4f(vec3f(lo.xyz), f32(lo.w)) / 255.;
         width = f32(hi.z) / 10.;
-        if hi.w == 4u {
+        if kind == 4u {
             p = vec3f(floor(p.xy) + vec2f(hi.xy) + 0.5, p.z);
             q = p;
         }
@@ -56,8 +67,8 @@ struct Stroke {
         if mode >= 4u { index = hi[mode - 4u]; }
         color = unpack4x8unorm(palette[mode * 64u + index / 4u][index % 4u]);
         color = vec4f(color.rgb * (f32(hi.z) / 255.), 1.);
-        if hi.w == 1u { color.a = cam.style.w; }
-        if hi.w == 2u { width = max(width * 0.45, 0.5); color.a = 0.15; }
+        if kind == 1u { color.a = cam.style.w; }
+        if kind == 2u { width = max(width * 0.45, 0.5); color.a = 0.15; }
     }
     let delta = q.xy - p.xy;
     let len = length(delta);
@@ -83,7 +94,7 @@ struct Ink { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 }
 
 @vertex fn plate(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
     let corner = vec2f(f32(v & 1u), f32(v >> 1u)) * cam.bed.xy;
-    let p = project(eye(vec3f(corner, 0.) - cam.origin.xyz));
+    let p = project(eye(vec3f(corner, 0.)));
     return clip(p.xy, p.z);
 }
 @fragment fn plate_color() -> @location(0) vec4f {

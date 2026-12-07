@@ -87,6 +87,7 @@ gcv model.gcode -e output.png \
 | `--print-info` | off | Add available slicer estimates, filament, temperatures, and layer settings to the PNG. Combine with `--no-legend` for the summary alone. |
 | `--orthographic` | off | Use an orthographic camera |
 | `--stats` | off | Print toolpath statistics as JSON |
+| `--max-segments N` | 100,000,000 | Limit on moves after arcs are split into straight segments |
 | `--strict` | off | Reject unsupported or approximate commands |
 
 ## Architecture

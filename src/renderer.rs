@@ -322,8 +322,17 @@ impl Projection {
             return None;
         }
         if a[2] < self.near || b[2] < self.near {
-            let fraction = (self.near - a[2]) / (b[2] - a[2]);
-            let intersection = std::array::from_fn(|axis| a[axis] + fraction * (b[axis] - a[axis]));
+            let origin = if (self.near - a[2]).abs() <= (self.near - b[2]).abs() {
+                a
+            } else {
+                b
+            };
+            let t = (self.near - origin[2]) / (b[2] - a[2]);
+            let intersection = [
+                (b[0] - a[0]).mul_add(t, origin[0]),
+                (b[1] - a[1]).mul_add(t, origin[1]),
+                self.near,
+            ];
             if a[2] < self.near {
                 a = intersection;
             } else {
@@ -350,12 +359,11 @@ impl Raster {
     fn new(width: u32, height: u32, background: [u8; 4]) -> Result<Self, RenderError> {
         validate_dimensions(width, height)?;
         let count = width as usize * height as usize;
-        let mut rgba = Vec::new();
-        rgba.try_reserve_exact(count * 4)
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(count)
             .map_err(|error| RenderError(format!("image allocation failed: {error}")))?;
-        for _ in 0..count {
-            rgba.extend_from_slice(&background);
-        }
+        pixels.resize(count, background);
         let mut depth = Vec::new();
         depth
             .try_reserve_exact(count)
@@ -365,7 +373,7 @@ impl Raster {
             frame: Frame {
                 width,
                 height,
-                rgba,
+                rgba: pixels.into_flattened(),
             },
             depth,
         })
@@ -668,34 +676,49 @@ fn clip_crossing(
     if !dx.is_finite() || !dy.is_finite() {
         return None;
     }
-    let mut low = 0.0_f64;
-    let mut high = 1.0_f64;
-    for (p, q) in [
-        (-dx, a.x + margin),
-        (dx, width + margin - a.x),
-        (-dy, a.y + margin),
-        (dy, height + margin - a.y),
+    // Measure crossings from the closer endpoint. A parameter such as
+    // 1 - 1e-20 is indistinguishable from 1, but its distance from B is not.
+    // Ordered keys: (false, t) for the first half, (true, -(1-t)) for the rest.
+    let mut low = (false, 0_f64);
+    let mut high = (true, 0_f64);
+    for (u, v, delta, min, max) in [
+        (a.x, b.x, dx, -margin, width + margin),
+        (a.y, b.y, dy, -margin, height + margin),
     ] {
-        if p.abs() < 1e-30 {
-            if q < 0.0 {
+        for (out_a, out_b, edge) in [(u < min, v < min, min), (u > max, v > max, max)] {
+            if out_a && out_b {
                 return None;
             }
-        } else {
-            let ratio = q / p;
-            if p < 0.0 {
-                low = low.max(ratio);
+            if out_a == out_b {
+                continue;
+            }
+            let t = if (edge - u).abs() <= (edge - v).abs() {
+                (false, (edge - u) / delta)
             } else {
-                high = high.min(ratio);
-            }
-            if low > high {
-                return None;
+                (true, (edge - v) / delta)
+            };
+            if out_a {
+                if t > low {
+                    low = t;
+                }
+            } else if t < high {
+                high = t;
             }
         }
     }
-    Some([low, high].map(|t| ScreenPoint {
-        x: a.x + t * dx,
-        y: a.y + t * dy,
-        metric: a.metric + t * (b.metric - a.metric),
+    if low > high {
+        return None;
+    }
+    Some([low, high].map(|(from_b, t)| {
+        let origin = if from_b { b } else { a };
+        if t == 0. {
+            return origin;
+        }
+        ScreenPoint {
+            x: dx.mul_add(t, origin.x).clamp(-margin, width + margin),
+            y: dy.mul_add(t, origin.y).clamp(-margin, height + margin),
+            metric: (b.metric - a.metric).mul_add(t, origin.metric),
+        }
     }))
 }
 
@@ -893,6 +916,14 @@ fn canvas(
     let projection = Projection::framed(subject.bounds(), bed, options, legend, |p, s| {
         subject.project(p, s)
     })?;
+    Ok((canvas_raster(bed, options, &projection)?, projection))
+}
+
+fn canvas_raster(
+    bed: [f64; 2],
+    options: &RenderOptions,
+    projection: &Projection,
+) -> Result<Raster, RenderError> {
     let background = if options.transparent {
         [0; 4]
     } else {
@@ -900,9 +931,9 @@ fn canvas(
     };
     let mut raster = Raster::new(options.width, options.height, background)?;
     if options.show_bed {
-        draw_bed(&mut raster, &projection, bed, background);
+        draw_bed(&mut raster, projection, bed, background);
     }
-    Ok((raster, projection))
+    Ok(raster)
 }
 
 pub fn render(toolpath: &ToolpathData, options: &RenderOptions) -> Result<Frame, RenderError> {
@@ -932,20 +963,12 @@ pub fn render(toolpath: &ToolpathData, options: &RenderOptions) -> Result<Frame,
     )
 }
 
-#[cfg(feature = "gui")]
-pub(crate) fn render_detailed(
-    print: &crate::geometry::DetailedPrint,
+/// Render a compact print without first creating an array of expanded segments.
+pub fn render_compact(
+    print: &crate::CompactPrint,
     options: &RenderOptions,
 ) -> Result<Frame, RenderError> {
-    let chunks: Vec<_> = print
-        .layers
-        .chunks(options.layers(print.total_layers()))
-        .collect();
-    render_lines(
-        [print.bed_x, print.bed_y],
-        print.bounds,
-        options,
-        None,
+    let colors = colors::preview_colors(
         print.segments().map(|s| {
             (
                 s.extrusion_type,
@@ -953,12 +976,26 @@ pub(crate) fn render_detailed(
                 colors::segment_value(&s, options.color_mode),
             )
         }),
-        &chunks,
-        |&chunk| {
-            chunk
-                .segments()
-                .map(|s| PreviewLine::from_segment(&s, options.color_mode))
-        },
+        print.bounds,
+        options.color_mode,
+        options.show_legend,
+        options.show_travel,
+    );
+    render_detailed_with_colors(print, options, colors)
+}
+
+pub(crate) fn render_detailed_with_colors(
+    print: &crate::geometry::DetailedPrint,
+    options: &RenderOptions,
+    colors: ((f64, f64), Vec<colors::LegendEntry>),
+) -> Result<Frame, RenderError> {
+    render_selection(
+        [print.bed_x, print.bed_y],
+        &print.layers,
+        options.layers(print.total_layers()),
+        colors,
+        options,
+        None,
     )
 }
 
@@ -967,23 +1004,158 @@ pub(crate) fn render_preview(
     options: &RenderOptions,
     info: Option<&crate::print_info::PrintInfo>,
 ) -> Result<Frame, RenderError> {
-    let chunks: Vec<_> = print
-        .geometry
-        .chunks(options.layers(print.layers))
-        .collect();
-    let values = print
-        .geometry
-        .chunks(0..print.layers)
-        .flat_map(|c| c.values());
-    render_lines(
+    let colors =
+        print
+            .geometry
+            .colors()
+            .finish(print.bounds, options.show_legend, options.show_travel);
+    render_selection(
         print.bed,
-        print.bounds,
+        print.geometry.detailed(),
+        options.layers(print.layers),
+        colors,
         options,
         info,
-        values,
-        &chunks,
-        |chunk| chunk.lines(),
     )
+}
+
+fn render_selection(
+    bed: [f64; 2],
+    data: &crate::geometry::DetailedLayers,
+    layers: std::ops::Range<usize>,
+    colors: ((f64, f64), Vec<colors::LegendEntry>),
+    options: &RenderOptions,
+    info: Option<&crate::print_info::PrintInfo>,
+) -> Result<Frame, RenderError> {
+    options.validate()?;
+    let (range, entries) = colors;
+    let legend = Legend::new(options, info, || entries);
+    let raw = data.layer_range(layers);
+    let index = framing::index::FramingIndex::for_range(data, raw.clone());
+    let subject = index.select(data, raw.clone(), options.show_travel);
+    let projection = Projection::framed(
+        subject.as_ref().map(|s| s.bounds()),
+        bed,
+        options,
+        legend.as_ref(),
+        |p, b| {
+            if let Some(s) = &subject {
+                s.project(p, b);
+            }
+        },
+    )?;
+    let chunks: Vec<_> = data
+        .raw_chunks(raw.clone())
+        .flat_map(|chunk| {
+            let r = chunk.raw_range();
+            (r.start..r.end)
+                .step_by(bands::MAX_LINES)
+                .map(move |start| chunk.slice(start..start + bands::MAX_LINES))
+        })
+        .map(|chunk| {
+            let tolerance =
+                features::arc_tolerance(&projection, index.enclosing_bounds(chunk.raw_range()));
+            (chunk, tolerance)
+        })
+        .collect();
+    let split = options.support_opacity < 1.
+        && chunks.iter().any(|(c, _)| {
+            c.moves()
+                .any(|s| s.feature == ExtrusionType::SupportMaterial)
+        });
+    draw_lines(
+        canvas_raster(bed, options, &projection)?,
+        &projection,
+        options,
+        range,
+        legend,
+        &chunks,
+        raw.len(),
+        split,
+        |&(chunk, tol), pass, emit| {
+            for span in chunk
+                .moves()
+                .filter(|s| Pass::of(s.feature, s.travel, split) == pass)
+            {
+                emit_span(&span, tol, pass, options.color_mode, range, emit)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+fn emit_span(
+    span: &crate::geometry::MoveSpan<'_>,
+    tolerance: f64,
+    pass: Pass,
+    mode: ColorMode,
+    range: (f64, f64),
+    emit: &mut dyn FnMut(PreviewLine) -> Result<(), RenderError>,
+) -> Result<(), RenderError> {
+    let arc = span.arc;
+    let stride = arc.filter(|_| pass == Pass::Opaque).map_or(1, |a| {
+        // Limit tangent changes independently of centerline deviation. At tiny
+        // scales a full turn cannot be replaced by a single arbitrarily shaded cap.
+        let angle = (std::f64::consts::PI / 12. / a.sweep.abs() * a.steps as f64) as u32;
+        let extent = a.center[0].abs().max(a.center[1].abs()) + a.radius;
+        (features::arc_stride(
+            a.radius,
+            a.sweep,
+            a.steps as usize,
+            (tolerance - extent * 128. * f64::EPSILON).max(0.),
+        ) as u32)
+            .min(angle.max(1))
+    });
+    if stride <= 1 {
+        for s in span.segments() {
+            emit(PreviewLine::from_segment(&s, mode))?;
+        }
+        return Ok(());
+    }
+    let arc = arc.unwrap();
+    let varying = mode == ColorMode::Flow
+        || mode == ColorMode::Height && (arc.plane[2] != 2 || span.start[2] != span.end[2]);
+    if varying {
+        // Chord length and midpoint can change color, including around the
+        // corrected endpoint. Merge only a run of identical output colors.
+        let mut run: Option<(PreviewLine, [u8; 3], u32)> = None;
+        for (i, s) in span.range.clone().zip(span.segments()) {
+            let line = PreviewLine::from_segment(&s, mode);
+            let ink = colors::value_color(mode, range, line.value);
+            if let Some((r, last, n)) = &mut run
+                && *n < stride
+                && *last == ink
+                && i + 1 < arc.steps
+            {
+                r.end = line.end;
+                *n += 1;
+            } else {
+                if let Some((r, _, _)) = run.take() {
+                    emit(r)?;
+                }
+                run = Some((line, ink, 1));
+            }
+        }
+        if let Some((r, _, _)) = run {
+            emit(r)?;
+        }
+    } else {
+        let mut i = span.range.start;
+        let s = span.segment(i);
+        let mut line = PreviewLine::from_segment(&s, mode);
+        let regular = span.range.end.min(arc.steps - 1);
+        while i < span.range.end {
+            i = if i < regular {
+                (i + stride).min(regular)
+            } else {
+                span.range.end
+            };
+            line.end = arc.point(span.start, span.end, i);
+            emit(line)?;
+            line.start = line.end;
+        }
+    }
+    Ok(())
 }
 
 fn render_lines<C: Sync, I: ExactSizeIterator<Item = PreviewLine>>(
@@ -1012,13 +1184,47 @@ fn render_lines<C: Sync, I: ExactSizeIterator<Item = PreviewLine>>(
         (frame(), colors())
     };
     let legend = Legend::new(options, info, || entries);
-    let (mut raster, projection) = canvas(bed, options, &subject, legend.as_ref())?;
-    let serial = chunks.iter().map(|c| lines(c).len()).sum::<usize>() < 16_384;
-    // Translucent strokes test the opaque depth but do not write it.
+    let (raster, projection) = canvas(bed, options, &subject, legend.as_ref())?;
     let split_support = options.support_opacity < 1.
         && chunks
             .iter()
             .any(|c| lines(c).any(|s| s.feature == ExtrusionType::SupportMaterial));
+    draw_lines(
+        raster,
+        &projection,
+        options,
+        range,
+        legend,
+        chunks,
+        chunks.iter().map(|c| lines(c).len()).sum(),
+        split_support,
+        |chunk, pass, emit| {
+            for s in lines(chunk).filter(|s| Pass::of(s.feature, s.travel, split_support) == pass) {
+                emit(s)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_lines<C: Sync>(
+    mut raster: Raster,
+    projection: &Projection,
+    options: &RenderOptions,
+    range: (f64, f64),
+    legend: Option<Legend>,
+    chunks: &[C],
+    count: usize,
+    split_support: bool,
+    visit: impl Fn(
+        &C,
+        Pass,
+        &mut dyn FnMut(PreviewLine) -> Result<(), RenderError>,
+    ) -> Result<(), RenderError>
+    + Sync,
+) -> Result<Frame, RenderError> {
+    // Translucent strokes test the opaque depth but do not write it.
     for pass in Pass::visible(
         if split_support {
             options.support_opacity
@@ -1028,7 +1234,6 @@ fn render_lines<C: Sync, I: ExactSizeIterator<Item = PreviewLine>>(
         options.show_travel,
     ) {
         let travel_pass = pass == Pass::Travel;
-        let selected = |s: &PreviewLine| Pass::of(s.feature, s.travel, split_support) == pass;
         let width = if travel_pass {
             (options.line_width * 0.45).max(0.5)
         } else {
@@ -1070,11 +1275,14 @@ fn render_lines<C: Sync, I: ExactSizeIterator<Item = PreviewLine>>(
         let paint = |band: &mut Band<'_>, y, (points, color)| {
             band.paint(points, y, || color, width, opacity, pass == Pass::Opaque)
         };
-        if serial {
-            for s in chunks.iter().flat_map(&lines).filter(selected) {
-                if let Some(line) = project(s)? {
-                    paint(&mut raster.band(), 0, line);
-                }
+        if count < 16_384 {
+            for chunk in chunks {
+                visit(chunk, pass, &mut |s| {
+                    if let Some(line) = project(s)? {
+                        paint(&mut raster.band(), 0, line);
+                    }
+                    Ok(())
+                })?;
             }
         } else {
             bands::draw(
@@ -1082,12 +1290,12 @@ fn render_lines<C: Sync, I: ExactSizeIterator<Item = PreviewLine>>(
                 width,
                 chunks,
                 |chunk, projected| {
-                    for s in lines(chunk).filter(selected) {
+                    visit(chunk, pass, &mut |s| {
                         if let Some(line) = project(s)? {
                             projected.push(line);
                         }
-                    }
-                    Ok(())
+                        Ok(())
+                    })
                 },
                 |band, y, line, _| paint(band, y, line),
             )?;
@@ -1161,6 +1369,117 @@ fn glyph(character: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_arc_projection_meets_pixel_error_and_preserves_translucent_joints() {
+        let data =
+            crate::parser::parse_compact("G0 X20 Z1\nG3 X0 Y20.001 I-20 J0 E1", None).unwrap();
+        let span = data
+            .layers
+            .raw_chunks(0..data.total_segments())
+            .flat_map(|c| c.moves())
+            .find(|s| s.arc.is_some())
+            .unwrap();
+        let reference: Vec<_> = span.endpoints().collect();
+        let mut simplified = false;
+        for perspective in [true, false] {
+            for zoom in [0.35, 1., 4.] {
+                let mut o = RenderOptions {
+                    width: 503,
+                    height: 357,
+                    show_bed: false,
+                    ..Default::default()
+                };
+                o.camera.perspective = perspective;
+                o.camera.zoom = zoom;
+                let p = Projection::new(data.bounds, [250.; 2], &o).unwrap();
+                let tolerance = features::arc_tolerance(&p, data.bounds);
+                let mut lines = vec![];
+                emit_span(
+                    &span,
+                    tolerance,
+                    Pass::Opaque,
+                    ColorMode::Feature,
+                    (0., 1.),
+                    &mut |line| {
+                        lines.push(line);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                simplified |= lines.len() < reference.len();
+                assert_eq!(lines[0].start, span.start);
+                assert_eq!(lines.last().unwrap().end, span.end);
+                for &(_, pt) in &reference {
+                    let q = p.project(pt).unwrap();
+                    let distance = lines
+                        .iter()
+                        .map(|s| {
+                            let a = p.project(s.start).unwrap();
+                            let b = p.project(s.end).unwrap();
+                            let (dx, dy) = (b.x - a.x, b.y - a.y);
+                            let t = (((q.x - a.x) * dx + (q.y - a.y) * dy) / (dx * dx + dy * dy))
+                                .clamp(0., 1.);
+                            (q.x - a.x - t * dx).hypot(q.y - a.y - t * dy)
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(distance <= 0.25 + 1e-10, "{distance} physical pixels");
+                }
+                let mut drawn = vec![];
+                emit_span(
+                    &span,
+                    tolerance,
+                    Pass::Support,
+                    ColorMode::Feature,
+                    (0., 1.),
+                    &mut |line| {
+                        drawn.push((line.start, line.end));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(drawn, reference);
+            }
+        }
+        assert!(simplified);
+    }
+
+    #[test]
+    fn clipping_remote_endpoint_retains_the_visible_span_and_local_endpoint() {
+        let a = ScreenPoint {
+            x: -1e30,
+            y: 0.,
+            metric: 0.,
+        };
+        let b = ScreenPoint {
+            x: 5.25,
+            y: 7.,
+            metric: 0.75,
+        };
+        for pair in [[a, b], [b, a]] {
+            let [u, v] = clip_line(pair[0], pair[1], 20., 20., 0.).unwrap();
+            let (left, right) = if u.x < v.x { (u, v) } else { (v, u) };
+            assert!(left.x.abs() < 1e-12);
+            assert_eq!((right.x, right.y, right.metric), (b.x, b.y, b.metric));
+        }
+    }
+
+    #[test]
+    fn both_cameras_preserve_canonical_chords_at_near_plane() {
+        let bounds = Bounds {
+            min: [-10.; 3],
+            max: [10.; 3],
+        };
+        let mut p = Projection::new(bounds, [200.; 2], &RenderOptions::default()).unwrap();
+        let box_at_camera = Bounds {
+            min: [-p.distance * 2.; 3],
+            max: [p.distance * 2.; 3],
+        };
+        for perspective in [true, false] {
+            p.perspective = perspective;
+            assert_eq!(features::arc_tolerance(&p, box_at_camera), 0.);
+        }
+    }
 
     #[test]
     fn overlapping_translucent_strokes_composite_on_any_background() {

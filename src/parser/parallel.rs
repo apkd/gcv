@@ -7,8 +7,29 @@ use rayon::prelude::*;
 
 const CHUNK: usize = 256 * 1024;
 const OVERLAP: usize = 8192;
-const DETAIL_SECTION_LIMIT: usize = 64 * 1024;
+// Share the temporary byte allowance across active workers. Never derive it
+// from the caller's whole-file logical limit.
+const WAVE_BYTES: usize = 32 * 1024 * 1024;
 const DETAIL_WAVE: usize = 8;
+
+/// Checkpoint warm-up needs modal coordinates and group state, not geometry.
+struct ModalProbe;
+impl Geometry for ModalProbe {
+    const NEEDS_FLOW: bool = false;
+    fn segment(&mut self, _: Segment) {}
+    fn end_layer(&mut self, _: f64) {}
+    fn append_section(&mut self, _: Self) {}
+    fn store_arc(
+        &mut self,
+        _: FeatureArc,
+        _: [f64; 3],
+        _: [f64; 3],
+        _: ExtrusionType,
+        _: bool,
+    ) -> bool {
+        true
+    }
+}
 
 #[derive(Clone)]
 struct Cursor {
@@ -49,13 +70,15 @@ impl Cursor {
     fn read<G: Geometry>(
         &mut self,
         text: &str,
-        limit: usize,
+        bytes: usize,
+        limits: ParseLimits,
         geometry: G,
     ) -> Option<(Builder<G>, usize)> {
         let mut builder = Builder::with_geometry(geometry);
         builder.z = self.z;
         builder.group_has_lines = self.has_lines;
-        builder.segment_limit = limit;
+        builder.scratch = bytes;
+        builder.limits = limits;
         let lines = read_lines(text, None, &mut self.state, &mut builder).ok()?;
         self.z = builder.z;
         self.has_lines = builder.group_has_lines;
@@ -69,15 +92,20 @@ pub(super) fn read<G: Geometry>(
     state: &mut State,
     out: &mut Builder<G>,
     section: &(impl Fn() -> G + Sync),
+    line_base: usize,
+    byte_base: usize,
 ) -> Result<usize, ParseError> {
-    if text.len() < CHUNK || rayon::current_num_threads() == 1 {
-        return read_lines(text, info, state, out);
+    if G::ORDERED || text.len() < CHUNK || rayon::current_num_threads() == 1 {
+        return read_lines_at(text, info, state, out, line_base, byte_base);
     }
     let mut parse = || {
-        parallel(text, state, out, section).map_or_else(|| read_lines(text, None, state, out), Ok)
+        parallel_at(text, state, out, section, line_base).map_or_else(
+            || read_lines_at(text, None, state, out, line_base, byte_base),
+            Ok,
+        )
     };
     if let Some(info) = info {
-        rayon::join(parse, || info.scan(text)).0
+        rayon::join(parse, || info.scan_at(text, byte_base)).0
     } else {
         parse()
     }
@@ -111,11 +139,22 @@ fn checkpoints(bytes: &[u8], marker: &[u8], max_stride: usize) -> Vec<(usize, us
     joins
 }
 
+#[cfg(test)]
 fn parallel<G: Geometry>(
     text: &str,
     state: &State,
     out: &mut Builder<G>,
     section: &(impl Fn() -> G + Sync),
+) -> Option<usize> {
+    parallel_at(text, &mut state.clone(), out, section, 0)
+}
+
+fn parallel_at<G: Geometry>(
+    text: &str,
+    state: &mut State,
+    out: &mut Builder<G>,
+    section: &(impl Fn() -> G + Sync),
+    line_base: usize,
 ) -> Option<usize> {
     let bytes = text.as_bytes();
     // Give large, detailed prints more workers without growing the budget
@@ -126,7 +165,7 @@ fn parallel<G: Geometry>(
     let max_stride = if G::NEEDS_FLOW {
         CHUNK * DETAIL_WAVE / width
     } else {
-        CHUNK
+        CHUNK.min(WAVE_BYTES / width / 10)
     };
     let (resets, joins) = [
         (true, b"\nG92 E".as_slice()),
@@ -138,28 +177,25 @@ fn parallel<G: Geometry>(
     .into_iter()
     .map(|(resets, marker)| (resets, checkpoints(bytes, marker, max_stride)))
     .find(|(_, joins)| joins.len() >= 3)?;
-    // Split the original segment budget across workers. If a section needs
-    // more, the serial parser enforces the file-wide limit and exact error line.
-    let budget = |n: usize| (MAX_SEGMENTS as u64 * n as u64 / bytes.len() as u64) as usize;
+    let remaining = ParseLimits {
+        max_segments: out.limits.max_segments - out.work,
+    };
     let mut seed = Cursor::at(state, out);
-    let (mut joined, mut offset) = seed.read(&text[..joins[0].1], budget(joins[0].1), section())?;
+    // The verified prefix is final geometry, not a speculative allocation.
+    let (mut joined, mut offset) =
+        seed.read(&text[..joins[0].1], usize::MAX, remaining, section())?;
     if !resets && !seed.state.absolute_e {
         return None;
     }
-    // Detailed sections hold every chord. Join a few at a time to bound
-    // temporary memory and start each wave with verified machine settings.
-    let wave = if G::NEEDS_FLOW { width } else { joins.len() };
+    // Bound all unverified geometry across workers, and seed the next wave
+    // from the last verified modal state.
+    let wave = width;
     let section_end = |i: usize| joins.get(i + 1).map_or(text.len(), |j| j.1);
     for base in (0..joins.len()).step_by(wave) {
         let cuts = &joins[base..(base + wave).min(joins.len())];
-        let available = MAX_SEGMENTS - joined.count;
-        let detail_limit = (available.min(DETAIL_WAVE * DETAIL_SECTION_LIMIT) / cuts.len())
-            .min(DETAIL_SECTION_LIMIT);
-        // Each worker drops its warm-up strokes before building the section.
-        let overlap_limit = if G::NEEDS_FLOW {
-            detail_limit.min(OVERLAP * 4)
-        } else {
-            OVERLAP * 4
+        let scratch = WAVE_BYTES / cuts.len();
+        let available = ParseLimits {
+            max_segments: remaining.max_segments - joined.work,
         };
         let parts: Vec<_> = cuts
             .par_iter()
@@ -175,35 +211,48 @@ fn parallel<G: Geometry>(
                     {
                         cursor.state.feature = feature;
                     }
-                    cursor.read(&text[start..cut], overlap_limit, FeaturePaths::default())?;
+                    cursor.read(
+                        &text[start..cut],
+                        scratch,
+                        ParseLimits {
+                            max_segments: remaining.max_segments.min(OVERLAP * 16),
+                        },
+                        ModalProbe,
+                    )?;
                 }
                 let entry = cursor.clone();
                 let end = section_end(base + i);
-                let limit = if G::NEEDS_FLOW {
-                    detail_limit
-                } else {
-                    budget(end - cut)
-                };
-                let part = cursor.read(&text[cut..end], limit, section())?;
+                let part = cursor.read(&text[cut..end], scratch, available, section())?;
                 Some((entry, cursor, part))
             })
             .collect();
         for (i, candidate) in parts.into_iter().enumerate() {
-            let remaining = MAX_SEGMENTS - joined.count;
+            let available = ParseLimits {
+                max_segments: remaining.max_segments - joined.work,
+            };
             let (part, lines) = if let Some((entry, end, part)) = candidate
                 && seed.matches::<G>(&entry)
             {
                 seed = end;
                 part
             } else {
-                let limit = if G::NEEDS_FLOW {
-                    remaining.min(DETAIL_SECTION_LIMIT)
-                } else {
-                    remaining
-                };
-                seed.read(&text[cuts[i].1..section_end(base + i)], limit, section())?
+                // A failed admission or mismatched guess does not invalidate
+                // previous sections. Replay directly into verified output:
+                // this section no longer needs a speculative storage slot.
+                offset += read_lines_at(
+                    &text[cuts[i].1..section_end(base + i)],
+                    None,
+                    &mut seed.state,
+                    &mut joined,
+                    offset,
+                    0,
+                )
+                .ok()?;
+                seed.z = joined.z;
+                seed.has_lines = joined.group_has_lines;
+                continue;
             };
-            if part.arc_budget_peak > remaining || part.count > remaining {
+            if part.work > available.max_segments {
                 return None;
             }
             joined.index += part.index;
@@ -211,6 +260,9 @@ fn parallel<G: Geometry>(
                 return None;
             }
             joined.count += part.count;
+            joined.work += part.work;
+            joined.z = seed.z;
+            joined.group_has_lines = seed.has_lines;
             if let Some(b) = part.bounds {
                 let bounds = joined.bounds.get_or_insert(b);
                 bounds.include(b.min);
@@ -223,15 +275,31 @@ fn parallel<G: Geometry>(
             joined.geometry.append_section(part.geometry);
         }
     }
-    joined.z = seed.z;
-    joined.group_has_lines = seed.has_lines;
-    *out = joined;
+    if out.index + joined.index >= MAX_LAYERS {
+        return None;
+    }
+    out.geometry.append_section(joined.geometry);
+    out.work += joined.work;
+    out.count += joined.count;
+    out.index += joined.index;
+    out.z = seed.z;
+    out.group_has_lines = seed.has_lines;
+    if let Some(b) = joined.bounds {
+        let bounds = out.bounds.get_or_insert(b);
+        bounds.include(b.min);
+        bounds.include(b.max);
+    }
+    for (key, d) in joined.diagnostics {
+        out.warn(line_base + d.line, &key, d.message);
+    }
+    *state = seed.state;
     Some(offset)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::PreviewPaths;
     use std::fmt::Write;
 
     fn sample(relative: bool) -> String {
@@ -284,7 +352,7 @@ mod tests {
                 g.batches.into_iter().flat_map(|batch| {
                     (0..batch.strokes.len()).map(move |i| {
                         let s = &batch.strokes[i];
-                        let [start, end] = batch.endpoints(s.vertex);
+                        let [start, end] = batch.endpoints(batch.vertex(s));
                         (
                             start,
                             end,
@@ -412,6 +480,101 @@ mod tests {
     }
 
     #[test]
+    fn windows_preserve_modal_state_counts_and_absolute_line_numbers() {
+        let text = sample(true);
+        let meta = Metadata::default();
+        let mut p = Interpreter::new(FeaturePaths::default(), ParseLimits::default(), &meta);
+        let mut start = 0;
+        // Cut inside a layer, not at a parser or modal checkpoint.
+        while let Some(nl) = text
+            .as_bytes()
+            .get(start + 350_000..)
+            .and_then(|b| memchr::memchr(b'\n', b))
+        {
+            let end = start + 350_001 + nl;
+            p.read(&text[start..end], None, &FeaturePaths::default)
+                .unwrap();
+            start = end;
+        }
+        p.read(&text[start..], None, &FeaturePaths::default)
+            .unwrap();
+        let error = p
+            .read("G1 Xnot-a-number", None, &FeaturePaths::default)
+            .unwrap_err();
+        assert_eq!(error.line, text.lines().count() + 1);
+        let windows = p.finish(meta);
+        let single = parse_features(&text, None).unwrap();
+        assert_eq!(windows.segments, single.segments);
+        assert_eq!(windows.layers, single.layers);
+        assert_eq!(windows.bounds, single.bounds);
+        assert_eq!(windows.diagnostics, single.diagnostics);
+        assert_eq!(windows.geometry.counts, single.geometry.counts);
+    }
+
+    #[test]
+    fn retained_moves_match_canonical_coordinates_flow_and_z_groups() {
+        // Cross recurrence anchors, corrected endpoints, all planes, G92
+        // discontinuities and a transition from empty to one-chord layers.
+        for plane in [
+            "G17\nG2 I2 Z2 E3 P3",
+            "G18\nG3 K2 Y2 E4 P3",
+            "G19\nG2 J3 X2 E2 P3",
+        ] {
+            let text = format!(
+                "M83\nG1 X10 Y10 F456\n{plane}\nG92 X25 Y25 Z25\nG17\nG3 X25.001 Y25.001 I3 E2\nG1 X0 Y0 E1"
+            );
+            let full = parse_gcode(&text).unwrap();
+            let compact = parse_compact(&text, None).unwrap();
+            assert_eq!(compact.bounds, full.bounds);
+            assert!(
+                compact
+                    .layers
+                    .layer_ranges()
+                    .map(|(z, r)| (z.to_bits(), r.len()))
+                    .eq(full
+                        .layers
+                        .iter()
+                        .map(|l| (l.z_height.to_bits(), l.segments.len())))
+            );
+            assert!(compact.segments().zip(full.segments()).all(|(a, b)| a == *b
+                && a.volumetric_flow.to_bits() == b.volumetric_flow.to_bits()
+                && a.start.map(f64::to_bits) == b.start.map(f64::to_bits)
+                && a.end.map(f64::to_bits) == b.end.map(f64::to_bits)));
+        }
+    }
+
+    #[test]
+    fn a_helix_with_irregular_z_rounding_keeps_its_source_arc() {
+        // At this height some consecutive steps round below the grouping
+        // tolerance, while others cross it. This is neither a flat arc nor
+        // one group per chord.
+        let text = "M83\nG0 Z4200000\nG3 I100 Z4200000.000003 E1 F600";
+        let canonical = parse_gcode(text).unwrap();
+        let compact = parse_compact(text, None).unwrap();
+        assert!(
+            canonical.total_layers() > 2 && canonical.total_layers() < canonical.total_segments()
+        );
+        assert!(
+            compact
+                .layers
+                .raw_chunks(0..compact.total_segments())
+                .flat_map(|c| c.moves())
+                .any(|m| m.arc.is_some())
+        );
+        assert!(compact.segments().eq(canonical.segments().cloned()));
+        assert!(
+            compact
+                .layers
+                .layer_ranges()
+                .map(|(z, r)| (z.to_bits(), r.len()))
+                .eq(canonical
+                    .layers
+                    .iter()
+                    .map(|l| (l.z_height.to_bits(), l.segments.len())))
+        );
+    }
+
+    #[test]
     fn late_errors_keep_serial_line_numbers_and_limits() {
         // The final arc has many planned chords but none long enough to draw.
         // Serial parsing still checks their budget before starting that arc.
@@ -419,13 +582,17 @@ mod tests {
         let padding = format!("G92 E0\n;{}\n", " ".repeat(CHUNK / 2));
         text.push_str(&padding.repeat(12));
         text.push_str("G2 I.000000002 P10000 E10\n");
-        let expected = read_lines(
-            &text,
-            None,
-            &mut State::default(),
-            &mut Builder::<FeaturePaths>::new(),
-        )
-        .unwrap_err();
-        assert_eq!(parse_features(&text, None).err().unwrap(), expected);
+        let limits = ParseLimits {
+            max_segments: 5_000_000,
+        };
+        let mut serial = Builder::<FeaturePaths>::new();
+        serial.limits = limits;
+        let expected = read_lines(&text, None, &mut State::default(), &mut serial).unwrap_err();
+        assert_eq!(
+            interpret_with_limits(&text, None, limits, FeaturePaths::default)
+                .err()
+                .unwrap(),
+            expected
+        );
     }
 }

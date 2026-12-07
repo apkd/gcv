@@ -192,6 +192,9 @@ impl LayerTable {
     pub(crate) fn push(&mut self, segment: Segment) {
         self.segments.push(segment);
     }
+    pub(crate) fn try_reserve_segment(&mut self) -> bool {
+        self.segments.try_reserve(1).is_ok()
+    }
     pub(crate) fn finish(&mut self, z: f64) {
         self.ends.push((z, self.segments.len()));
     }

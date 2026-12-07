@@ -315,6 +315,28 @@ fn huge_arc_is_rejected_before_tessellation() {
 }
 
 #[test]
+fn logical_budget_is_charged_before_expansion_even_for_discarded_chords() {
+    use gcv::parser::{ParseLimits, parse_gcode_with_limits};
+    let text = "M83\nG1 X1\nG2 I0.000000002 E1\nG1 X2";
+    // Every chord of this tiny full circle is individually below the move
+    // tolerance; the attempted work must still be charged before the next line.
+    let error = parse_gcode_with_limits(text, ParseLimits { max_segments: 73 }).unwrap_err();
+    assert_eq!(error.line, 4);
+    let data = parse_gcode_with_limits(text, ParseLimits { max_segments: 74 }).unwrap();
+    assert_eq!(data.total_segments(), 2);
+    let unsafe_arc = "G3 I1000000000";
+    assert!(
+        parse_gcode_with_limits(
+            unsafe_arc,
+            ParseLimits {
+                max_segments: usize::MAX
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn unsupported_geometry_is_visible_and_warnings_are_deduplicated() {
     let data =
         parse_gcode("G54\nG54\nG10 L2 X10\nG1 X1\nG28 X\nG1 X2\nG92 X0\nT1\nSET_GCODE_OFFSET X=10")

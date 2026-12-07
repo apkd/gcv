@@ -93,6 +93,33 @@ fn colored_pixels(frame: &gcv::renderer::Frame) -> usize {
 }
 
 #[test]
+fn compact_render_matches_canonical_translucent_arcs_and_layer_cuts_in_every_mode() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"M83\nG1 Z1\nG0 X20\n;TYPE:Support material\nM106 S126\nM104 S197\nG3 I-5 Z3 E1 F1600\n;TYPE:Perimeter\nG1 X12 Y8 E1 F2400\nG0 X20 Y0\n").unwrap();
+    let materialized = gcv::load_toolpath(file.path()).unwrap();
+    let compact = gcv::load_compact(file.path()).unwrap();
+    let mid = materialized.total_layers() / 2;
+    for mode in ColorMode::ALL {
+        for (min, max) in [(0, None), (mid, Some(mid + 8))] {
+            let o = RenderOptions {
+                color_mode: mode,
+                support_opacity: 0.45,
+                layer_min: min,
+                layer_max: max,
+                show_legend: true,
+                show_travel: true,
+                ..options()
+            };
+            assert_eq!(
+                gcv::renderer::render_compact(&compact, &o).unwrap(),
+                render(&materialized, &o).unwrap(),
+                "{mode} layer {min}"
+            );
+        }
+    }
+}
+
+#[test]
 fn camera_presets_have_orthonormal_bases_including_top_pole() {
     for preset in CameraPreset::ALL {
         let camera = Camera::from_preset(preset);

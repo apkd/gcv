@@ -453,3 +453,67 @@ fn no_data_blocks_is_an_error() {
             .contains("no G-code")
     );
 }
+
+#[test]
+fn codec_chunks_preserve_unicode_and_meatpack_command_state() {
+    // Put both the multibyte character and the extended command at chunk
+    // boundaries. UTF-8/MeatPack state belongs to a block, not an I/O buffer.
+    for padding in [32 * 1024 - 2, 32 * 1024 - 1, 32 * 1024, 64 * 1024 - 1] {
+        let mut packed = vec![b' '; padding];
+        packed.extend_from_slice("🟢".as_bytes());
+        packed.extend([255, 255, 251, 0x1d, 0xcc]);
+        let z = zlib(&packed);
+        let text = decode_bgcode(&file(1, 1, packed.len(), &z)).unwrap();
+        assert_eq!(&text[padding..], "🟢G1\n");
+        let mut command = vec![b' '; padding];
+        command.extend([255, 255, 251, 0x1d, 0xcc]);
+        let text = decode_bgcode(&file(0, 1, command.len(), &command)).unwrap();
+        assert_eq!(&text[padding..], "G1\n");
+    }
+
+    let c = "é".as_bytes();
+    let mut broken = header(1, false);
+    for byte in c {
+        broken.extend(block(1, 0, 1, &[0, 0], &[*byte], false));
+    }
+    assert!(
+        decode_bgcode(&broken)
+            .unwrap_err()
+            .message
+            .contains("UTF-8")
+    );
+}
+
+#[test]
+fn corrupted_payload_checksum_wins_over_compression_and_text_errors() {
+    for (compression, encoding, payload) in [
+        (0, 0, &[255][..]),
+        (1, 0, b"not zlib"),
+        (0, 1, &[255, 255, 0]),
+    ] {
+        let mut bytes = file(compression, encoding, payload.len(), payload);
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(decode_bgcode(&bytes).unwrap_err().message.contains("CRC32"));
+    }
+}
+
+#[test]
+fn nested_metadata_is_canonical_and_cannot_split_a_command() {
+    let mut bytes = header(1, true);
+    bytes.extend(block(1, 0, 4, &[0, 0], b"G1 X", true));
+    let data =
+        br#"{"z":"last","a":{"TYPE":"Infill","k":"first","k":"last\r\nG92 E999"},"t":["nil",2]}"#;
+    bytes.extend(block(3, 1, data.len(), &[1, 0], &zlib(data), true));
+    let mut ini = vec![b';'; 8191];
+    ini.extend_from_slice(b"\r\n\r\nTYPE:Infill\r");
+    bytes.extend(block(0, 0, ini.len(), &[0, 0], &ini, true));
+    bytes.extend(block(1, 0, 5, &[0, 0], b"10 E1", true));
+    let text = decode_bgcode(&bytes).unwrap();
+    assert!(text.starts_with("; TYPE = Infill\n; k = last\n; G92 E999\n; t = nil,2\n; z = last\n"));
+    let parsed = gcv::parse_bytes(&bytes).unwrap();
+    assert_eq!(parsed, gcv::parser::parse_gcode(&text).unwrap());
+    assert_eq!(
+        parsed.layers.get(0).unwrap().segments[0].extrusion_type,
+        gcv::types::ExtrusionType::Infill
+    );
+}

@@ -148,6 +148,22 @@ fn file_reload_replaces_geometry_and_resets_layers() {
 }
 
 #[test]
+fn reload_honors_the_selected_segment_limit() {
+    let Some(mut app) = viewer() else { return };
+    app.limits.max_segments = 1;
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bgcode/reference.gcode");
+    app.request_load(path.clone(), &egui::Context::default());
+    let Event::Loaded(reloaded, result) =
+        app.events_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+    else {
+        panic!("expected file load event");
+    };
+    assert_eq!(reloaded, path);
+    assert!(matches!(result, Err(message) if message.contains("segment")));
+}
+
+#[test]
 fn failed_reload_keeps_current_model() {
     let ctx = egui::Context::default();
     let Some(mut app) = viewer() else {

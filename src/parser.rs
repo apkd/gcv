@@ -6,7 +6,12 @@
 //! remain independent, as in gcode-lib. XYZ G92 uses programmed coordinates;
 //! it does not simulate machine work offsets. Arc chords are at most 0.2 mm
 //! and 5 degrees. Unlike upstream, pure Z moves are included as travel lines.
-use crate::geometry::{FeaturePaths, Geometry, PlanarArc, PreviewPaths, Print};
+#[cfg(test)]
+use crate::geometry::FeaturePaths;
+use crate::geometry::{
+    ArcLayers, FeatureArc, Geometry, Print,
+    motion::{ArcMotion, EPS},
+};
 use crate::types::LayerTable;
 use crate::types::{Bounds, Diagnostic, ExtrusionType, Segment, ToolpathData};
 use std::{
@@ -15,13 +20,28 @@ use std::{
     fmt,
 };
 
-const EPS: f64 = 1e-9;
-const MAX_SEGMENTS: usize = 5_000_000;
+/// Limits logical work, not reserved capacity. Each source arc also has its
+/// own admission guard so raising the whole-file limit cannot authorize a
+/// single unbounded expansion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseLimits {
+    pub max_segments: usize,
+}
+impl Default for ParseLimits {
+    fn default() -> Self {
+        Self {
+            max_segments: 100_000_000,
+        }
+    }
+}
+const MAX_ARC_STEPS: usize = 5_000_000;
 const MAX_LAYERS: usize = 1_000_000;
-const MAX_LINE_BYTES: usize = 1_048_576;
+pub(crate) const MAX_LINE_BYTES: usize = 1_048_576;
 const MAX_NUMBER: f64 = 1e12;
 
+mod metadata;
 mod parallel;
+use metadata::Metadata;
 
 fn supported_number(value: f64) -> bool {
     value.abs() <= MAX_NUMBER
@@ -42,6 +62,11 @@ impl fmt::Display for ParseError {
     }
 }
 impl Error for ParseError {}
+impl ParseError {
+    pub(crate) fn is_resource_limit(&self) -> bool {
+        self.message.starts_with("viewer limit:")
+    }
+}
 fn error(line: usize, message: impl Into<String>) -> ParseError {
     ParseError {
         line,
@@ -57,23 +82,33 @@ struct Word {
 #[derive(Default)]
 struct Words {
     items: Vec<Word>,
-    fields: [Option<f64>; 26],
+    fields: [f64; 26],
     present: u32,
+    numbered: u32,
 }
 impl Words {
     fn get(&self, key: u8) -> Option<f64> {
-        if self.has(key) {
-            self.fields[usize::from(key - b'A')]
-        } else {
-            None
-        }
+        let i = key - b'A';
+        (self.numbered & (1 << i) != 0).then(|| self.fields[usize::from(i)])
     }
     fn has(&self, key: u8) -> bool {
         self.present & (1 << (key - b'A')) != 0
     }
     fn set(&mut self, key: u8, value: Option<f64>) {
-        self.fields[usize::from(key - b'A')] = value;
-        self.present |= 1 << (key - b'A');
+        let i = key - b'A';
+        self.present |= 1 << i;
+        if let Some(value) = value {
+            self.fields[usize::from(i)] = value;
+            self.numbered |= 1 << i;
+        } else {
+            self.numbered &= !(1 << i);
+        }
+    }
+
+    fn number(&mut self, key: u8, value: f64) {
+        let i = key - b'A';
+        self.fields[usize::from(i)] = value;
+        self.present |= 1 << i;
     }
 
     // The common slicer form: one motion followed by plain decimal fields.
@@ -88,8 +123,8 @@ impl Words {
         let mut rest = rest.trim_ascii_start();
         self.present = 0;
         if let Some(([x, y], tail)) = fixed_xy(rest) {
-            self.set(b'X', Some(x));
-            self.set(b'Y', Some(y));
+            self.number(b'X', x);
+            self.number(b'Y', y);
             rest = tail.trim_ascii_start();
         }
         while !rest.is_empty() {
@@ -101,9 +136,10 @@ impl Words {
                 return None;
             }
             let (value, tail) = decimal(digits)?;
-            self.set(key, Some(value));
+            self.number(key, value);
             rest = tail.trim_ascii_start();
         }
+        self.numbered = self.present;
         Some(u32::from(*n - b'0'))
     }
 }
@@ -225,8 +261,12 @@ struct Builder<G> {
     index: usize,
     group_has_lines: bool,
     count: usize,
-    segment_limit: usize,
-    arc_budget_peak: usize,
+    limits: ParseLimits,
+    // Admission counts every planned arc chord, including ones too short to draw.
+    work: usize,
+    // Remaining byte allowance for unverified geometry. Verified output is
+    // not limited here; the independent logical work limit still applies.
+    scratch: usize,
     bounds: Option<Bounds>,
     diagnostics: Vec<(String, Diagnostic)>,
 }
@@ -245,8 +285,9 @@ impl<G: Geometry> Builder<G> {
             index: 0,
             group_has_lines: false,
             count: 0,
-            segment_limit: MAX_SEGMENTS,
-            arc_budget_peak: 0,
+            limits: ParseLimits::default(),
+            work: 0,
+            scratch: usize::MAX,
             bounds: None,
             diagnostics: vec![],
         }
@@ -267,7 +308,13 @@ impl<G: Geometry> Builder<G> {
     fn change_z(&mut self, z: f64, line: usize) -> Result<(), ParseError> {
         if (z - self.z).abs() > EPS && self.group_has_lines {
             if self.index >= MAX_LAYERS - 1 {
-                return Err(error(line, "layer group limit exceeded (1,000,000)"));
+                return Err(error(
+                    line,
+                    "viewer limit: layer group limit exceeded (1,000,000)",
+                ));
+            }
+            if G::NEEDS_FLOW {
+                self.take_space(64, line)?;
             }
             self.geometry.end_layer(self.z);
             self.index += 1;
@@ -280,6 +327,28 @@ impl<G: Geometry> Builder<G> {
         }
         Ok(())
     }
+    fn reserve_work(&mut self, n: usize, line: usize) -> Result<(), ParseError> {
+        if n > self.limits.max_segments - self.work {
+            return Err(error(
+                line,
+                format!(
+                    "viewer limit: segment budget of {} exceeded; set --max-segments to allow more",
+                    self.limits.max_segments
+                ),
+            ));
+        }
+        self.work += n;
+        Ok(())
+    }
+    fn take_space(&mut self, bytes: usize, line: usize) -> Result<(), ParseError> {
+        if self.scratch != usize::MAX {
+            self.scratch = self
+                .scratch
+                .checked_sub(bytes)
+                .ok_or_else(|| error(line, "speculative geometry budget exhausted"))?;
+        }
+        Ok(())
+    }
     fn push(
         &mut self,
         start: [f64; 3],
@@ -287,6 +356,7 @@ impl<G: Geometry> Builder<G> {
         e_delta: f64,
         state: &State,
         line: usize,
+        arc: bool,
     ) -> Result<(), ParseError> {
         let distance2 = start
             .iter()
@@ -296,13 +366,14 @@ impl<G: Geometry> Builder<G> {
         if distance2 <= EPS * EPS {
             return Ok(());
         }
-        if self.count >= self.segment_limit {
-            return Err(error(line, "segment limit exceeded (5,000,000)"));
+        if !arc {
+            self.reserve_work(1, line)?;
         }
+        let travel = e_delta <= EPS;
+        self.take_space(G::speculative_bytes(travel, false), line)?;
         if !start.into_iter().chain(end).all(supported_number) {
             return Err(error(line, "coordinate exceeds supported finite range"));
         }
-        let travel = e_delta <= EPS;
         let volume = e_delta
             * if state.volumetric_e {
                 1.0
@@ -316,6 +387,12 @@ impl<G: Geometry> Builder<G> {
         };
         if !flow.is_finite() {
             return Err(error(line, "volumetric flow overflow"));
+        }
+        if !self.geometry.reserve_segment() {
+            return Err(error(
+                line,
+                "viewer limit: insufficient memory to materialize toolpath segments",
+            ));
         }
         self.geometry.segment(Segment {
             start,
@@ -347,58 +424,58 @@ impl<G: Geometry> Builder<G> {
 /// geometry-changing commands emit diagnostics. Malformed motion words and
 /// impossible arcs return a line-numbered error rather than invented geometry.
 pub fn parse_gcode(text: &str) -> Result<ToolpathData, ParseError> {
-    parse_detailed(text, None)
+    parse_gcode_with_limits(text, ParseLimits::default())
 }
 
-pub(crate) fn parse_detailed(
+/// As `parse_gcode`, with a caller-selected whole-file logical-segment budget.
+pub fn parse_gcode_with_limits(
     text: &str,
-    info: Option<&mut crate::print_info::Collector>,
+    limits: ParseLimits,
 ) -> Result<ToolpathData, ParseError> {
-    parse_layers::<LayerTable>(text, info)
+    Ok(interpret_with_limits(text, None, limits, LayerTable::default)?.into_layers())
 }
 
+#[cfg(test)]
 pub(crate) fn parse_compact(
     text: &str,
     info: Option<&mut crate::print_info::Collector>,
 ) -> Result<crate::geometry::DetailedPrint, ParseError> {
-    parse_layers::<crate::geometry::DetailedLayers>(text, info)
+    Ok(interpret_with_limits(
+        text,
+        info,
+        ParseLimits::default(),
+        crate::geometry::DetailedLayers::default,
+    )?
+    .into_layers())
 }
 
-fn parse_layers<G: Geometry + Default>(
-    text: &str,
-    info: Option<&mut crate::print_info::Collector>,
-) -> Result<ToolpathData<G>, ParseError> {
-    let p = interpret(text, info, G::default)?;
-    Ok(ToolpathData {
-        layers: p.geometry,
-        bounds: p.bounds,
-        bed_x: p.bed[0],
-        bed_y: p.bed[1],
-        max_z: p.max_z,
-        diagnostics: p.diagnostics,
-    })
+impl<G> Print<G> {
+    pub(crate) fn into_layers(self) -> ToolpathData<G> {
+        ToolpathData {
+            layers: self.geometry,
+            bounds: self.bounds,
+            bed_x: self.bed[0],
+            bed_y: self.bed[1],
+            max_z: self.max_z,
+            diagnostics: self.diagnostics,
+        }
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_features(
     text: &str,
     info: Option<&mut crate::print_info::Collector>,
 ) -> Result<Print<FeaturePaths>, ParseError> {
-    interpret(text, info, FeaturePaths::default)
-}
-
-pub(crate) fn parse_preview(
-    text: &str,
-    info: Option<&mut crate::print_info::Collector>,
-    mode: crate::types::ColorMode,
-) -> Result<Print<PreviewPaths>, ParseError> {
-    interpret(text, info, || PreviewPaths::new(mode))
+    interpret_with_limits(text, info, ParseLimits::default(), FeaturePaths::default)
 }
 
 const MAX_DIAGNOSTICS: usize = 128;
 
-fn interpret<G: Geometry>(
+fn interpret_with_limits<G: Geometry>(
     text: &str,
     info: Option<&mut crate::print_info::Collector>,
+    limits: ParseLimits,
     section: impl Fn() -> G + Sync,
 ) -> Result<Print<G>, ParseError> {
     if memchr::memchr(0, text.as_bytes()).is_some() {
@@ -408,57 +485,142 @@ fn interpret<G: Geometry>(
         ));
     }
     let text = text.trim_start_matches('\u{feff}');
-    let parse = |mut state| {
-        let mut builder = Builder::with_geometry(section());
-        parallel::read(text, info, &mut state, &mut builder, &section)?;
-        Ok::<_, ParseError>(builder)
+    let scan = || {
+        let mut metadata = Metadata::default();
+        metadata.scan(text);
+        metadata
     };
-    // Only flow depends on the filament diameter. A feature preview can
-    // interpret the moves while another worker reads footer settings.
-    let (settings, builder) = if !G::NEEDS_FLOW && text.len() >= 1024 * 1024 {
-        rayon::join(|| metadata(text), || parse(State::default()))
+    let parse = |metadata: &Metadata| {
+        let mut p = Interpreter::new(section(), limits, metadata);
+        p.read(text, info, &section)?;
+        Ok::<_, ParseError>(p)
+    };
+    let (metadata, p) = if !G::NEEDS_FLOW && text.len() >= 1024 * 1024 {
+        rayon::join(scan, || parse(&Metadata::default()))
     } else {
-        let settings @ (_, _, _, diameter, _) = metadata(text);
-        (
-            settings,
-            parse(State {
-                filament_area: PI * (diameter / 2.).powi(2),
-                ..State::default()
-            }),
-        )
+        let meta = scan();
+        let p = parse(&meta);
+        (meta, p)
     };
-    let (bed_x, bed_y, max_z, _, bed_approximation) = settings;
-    let mut builder = builder?;
-    let bed_warning = bed_approximation.then(|| Diagnostic {
+    Ok(p?.finish(metadata))
+}
+
+/// Interpret complete-line windows without requiring contiguous decoded input.
+/// A prepass is only necessary for consumers whose flow depends on footer settings.
+pub(crate) fn interpret_source<G: Geometry>(
+    source: &mut crate::input::Source<'_>,
+    mut info: Option<&mut crate::print_info::Collector>,
+    limits: ParseLimits,
+    section: impl Fn() -> G + Sync,
+) -> Result<Print<G>, crate::LoadError> {
+    let mut meta = Metadata::default();
+    if G::NEEDS_FLOW {
+        source.visit(|window| {
+            meta.scan(window);
+            Ok(())
+        })?;
+    }
+    let mut p = Interpreter::new(section(), limits, &meta);
+    source.visit_final(|window| {
+        if !G::NEEDS_FLOW {
+            if window.len() >= 1024 * 1024 {
+                return rayon::join(
+                    || meta.scan(window),
+                    || p.read(window, info.as_deref_mut(), &section),
+                )
+                .1;
+            }
+            meta.scan(window);
+        }
+        p.read(window, info.as_deref_mut(), &section)
+    })?;
+    Ok(p.finish(meta))
+}
+
+struct Interpreter<G> {
+    builder: Builder<G>,
+    state: State,
+    lines: usize,
+    bytes: usize,
+}
+
+impl<G: Geometry> Interpreter<G> {
+    fn new(geometry: G, limits: ParseLimits, meta: &Metadata) -> Self {
+        let mut builder = Builder::with_geometry(geometry);
+        builder.limits = limits;
+        Self {
+            builder,
+            state: State {
+                filament_area: PI * (meta.settings().3 / 2.).powi(2),
+                ..State::default()
+            },
+            lines: 0,
+            bytes: 0,
+        }
+    }
+    fn read(
+        &mut self,
+        text: &str,
+        info: Option<&mut crate::print_info::Collector>,
+        section: &(impl Fn() -> G + Sync),
+    ) -> Result<(), ParseError> {
+        self.lines += parallel::read(
+            text,
+            info,
+            &mut self.state,
+            &mut self.builder,
+            section,
+            self.lines,
+            self.bytes,
+        )?;
+        self.bytes += text.len();
+        Ok(())
+    }
+    fn finish(self, meta: Metadata) -> Print<G> {
+        let (bed_x, bed_y, max_z, _, bed_approximation) = meta.settings();
+        let mut builder = self.builder;
+        let bed_warning = bed_approximation.then(|| Diagnostic {
         line:0,
         message:"A nonrectangular or offset bed_shape is represented by its rectangular width/height anchored at (0, 0).".into()
     });
-    if builder.group_has_lines {
-        builder.geometry.end_layer(builder.z);
+        if builder.group_has_lines {
+            builder.geometry.end_layer(builder.z);
+        }
+        Print {
+            geometry: builder.geometry,
+            segments: builder.count,
+            layers: builder.index + usize::from(builder.group_has_lines),
+            bed: [bed_x, bed_y],
+            max_z,
+            bounds: builder.bounds.unwrap_or(Bounds {
+                min: [0.0; 3],
+                max: [bed_x, bed_y, max_z],
+            }),
+            diagnostics: bed_warning
+                .into_iter()
+                .chain(builder.diagnostics.into_iter().map(|(_, d)| d))
+                .take(MAX_DIAGNOSTICS)
+                .collect(),
+        }
     }
-    Ok(Print {
-        geometry: builder.geometry,
-        segments: builder.count,
-        layers: builder.index + usize::from(builder.group_has_lines),
-        bed: [bed_x, bed_y],
-        max_z,
-        bounds: builder.bounds.unwrap_or(Bounds {
-            min: [0.0; 3],
-            max: [bed_x, bed_y, max_z],
-        }),
-        diagnostics: bed_warning
-            .into_iter()
-            .chain(builder.diagnostics.into_iter().map(|(_, d)| d))
-            .take(MAX_DIAGNOSTICS)
-            .collect(),
-    })
 }
 
 fn read_lines<G: Geometry>(
     text: &str,
+    info: Option<&mut crate::print_info::Collector>,
+    state: &mut State,
+    builder: &mut Builder<G>,
+) -> Result<usize, ParseError> {
+    read_lines_at(text, info, state, builder, 0, 0)
+}
+
+fn read_lines_at<G: Geometry>(
+    text: &str,
     mut info: Option<&mut crate::print_info::Collector>,
     state: &mut State,
     builder: &mut Builder<G>,
+    line_base: usize,
+    byte_base: usize,
 ) -> Result<usize, ParseError> {
     let mut words = Words::default();
     let mut lines = 0;
@@ -469,13 +631,13 @@ fn read_lines<G: Geometry>(
         let raw = &text[start..end];
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
         start = end + 1;
-        let line = index + 1;
-        lines = line;
+        lines = index + 1;
+        let line = line_base + lines;
         if raw.len() > MAX_LINE_BYTES {
             return Err(error(line, "line exceeds 1 MiB limit"));
         }
         if let Some(info) = &mut info
-            && end >= info.body_offset
+            && byte_base + end >= info.body_offset
         {
             info.line(raw);
         }
@@ -491,13 +653,11 @@ fn read_lines<G: Geometry>(
         }
         let owned;
         let code = if raw.contains(['(', '"']) {
-            let (code, comments) = split_comments(raw);
-            for comment in comments {
+            owned = strip_comments(raw, |comment| {
                 if let Some(feature) = parse_type_comment(comment) {
                     state.feature = feature;
                 }
-            }
-            owned = code;
+            });
             owned.as_str()
         } else if let Some((code, comment)) = raw.split_once(';') {
             if let Some(feature) = parse_type_comment(comment) {
@@ -757,7 +917,7 @@ fn make_move<G: Geometry>(
         if words.has(b'Z') {
             out.change_z(end[2], line)?;
         }
-        out.push(start, end, e_delta, state, line)?;
+        out.push(start, end, e_delta, state, line, false)?;
     } else {
         linearize_arc(state, out, words, start, end, e_delta, motion == 2, line)?;
     }
@@ -836,9 +996,9 @@ fn linearize_arc<G: Geometry>(
     let a0 = (start[v] - center[1]).atan2(start[u] - center[0]);
     let a1 = (end[v] - center[1]).atan2(end[u] - center[0]);
     let mut sweep = if clockwise {
-        -PlanarArc::phase(a0 - a1)
+        -FeatureArc::phase(a0 - a1)
     } else {
-        PlanarArc::phase(a1 - a0)
+        FeatureArc::phase(a1 - a0)
     };
     if sweep.abs() <= EPS {
         sweep = if clockwise { -TAU } else { TAU };
@@ -863,30 +1023,37 @@ fn linearize_arc<G: Geometry>(
         .max(sweep.abs() / 5_f64.to_radians())
         .ceil()
         .max(1.0);
-    if !steps_f.is_finite() || steps_f > (MAX_SEGMENTS - out.count) as f64 {
+    if !steps_f.is_finite() || steps_f > MAX_ARC_STEPS as f64 {
         return Err(error(
             line,
-            "arc exceeds remaining 5,000,000 segment budget",
+            "viewer limit: arc exceeds the per-arc segment budget (5,000,000)",
         ));
     }
     let steps = steps_f as usize;
-    // Arc admission reserves all canonical chords, including any that later
-    // turn out to have zero length. Preserve that check when joining sections.
-    out.arc_budget_peak = out.arc_budget_peak.max(out.count + steps);
-    let mut rotation = None;
+    out.reserve_work(steps, line)?;
+    let extent = center[0].abs().max(center[1].abs()) + radius;
+    let min_chord = radius.min(end_radius) * (sweep.abs() / steps_f) * 0.9;
+    // Regular XY runs restart at direct polar coordinates every 32 chords.
+    // Do not rotate when rounding can change whether a chord is drawable.
+    let arc = ArcMotion {
+        center,
+        radius,
+        angle: a0,
+        sweep,
+        steps: steps as u32,
+        plane: state.plane.map(|i| i as u8),
+        rotate: w == 2
+            && steps >= 4
+            && extent * (128. * f64::EPSILON) < EPS
+            && min_chord > 4. * EPS,
+    };
     if steps > 1 && w == 2 {
-        let arc = PlanarArc {
-            center,
-            radius,
+        let arc = FeatureArc {
+            motion: arc,
             end_error: (end_radius - radius).abs(),
-            angle: a0,
-            sweep,
-            steps,
         };
         // Only bulk count chords when all of them move by a representable
         // distance. Degenerate or extreme-coordinate arcs use the exact loop.
-        let extent = center[0].abs().max(center[1].abs()) + radius;
-        let min_chord = radius.min(end_radius) * (sweep.abs() / steps_f) * 0.9;
         if end[2] == start[2]
             && extent <= MAX_NUMBER
             && min_chord > EPS + extent * f64::EPSILON * 8.0
@@ -894,62 +1061,134 @@ fn linearize_arc<G: Geometry>(
                 .geometry
                 .store_arc(arc, start, end, state.feature, e_delta / steps_f <= EPS)
         {
-            if out.count >= out.segment_limit {
-                return Err(error(line, "segment limit exceeded (5,000,000)"));
-            }
-            // A retained arc takes one worker budget slot, regardless of its
-            // logical chord count. The file-wide segment limit still applies.
-            out.segment_limit = (out.segment_limit + steps - 1).min(MAX_SEGMENTS);
+            out.take_space(G::speculative_bytes(e_delta / steps_f <= EPS, true), line)?;
             let bounds = out.bounds.get_or_insert(Bounds {
                 min: start,
                 max: start,
             });
             bounds.include(start);
             bounds.include(end);
-            arc.include_curve(bounds, start[2]);
+            arc.include_curve(bounds, start, end);
             out.count += steps;
             out.group_has_lines = true;
             return Ok(());
         }
-        // Rotate short runs of radii in the XY plane. Direct angle evaluation
-        // every 32 chords bounds drift. Keep the original calculation when
-        // coordinate rounding could change whether a chord counts as a move.
-        if steps >= 4 && extent * (128. * f64::EPSILON) < EPS && min_chord > 4. * EPS {
-            rotation = Some((sweep / steps_f).sin_cos());
-        }
     }
-    let mut previous = start;
-    let mut radial = [start[u] - center[0], start[v] - center[1]];
-    for index in 1..=steps {
-        let t = index as f64 / steps as f64;
-        let point = if index == steps {
-            end
-        } else {
-            radial = match rotation {
-                Some((s, c)) if index % 32 != 0 => {
-                    [radial[0] * c - radial[1] * s, radial[0] * s + radial[1] * c]
-                }
-                _ => {
-                    let (s, c) = (a0 + sweep * t).sin_cos();
-                    [radius * c, radius * s]
-                }
-            };
-            let mut point = start;
-            point[u] = center[0] + radial[0];
-            point[v] = center[1] + radial[1];
-            point[w] = start[w] + (end[w] - start[w]) * t;
-            point
-        };
+    let e = e_delta / steps_f;
+    if G::SOURCE_ARCS && steps > 1 && retain_arc(out, state, arc, start, end, e, line)? {
+        return Ok(());
+    }
+    for (previous, point) in arc.chords(start, end, 0..arc.steps) {
         // Match the original's linearize-before-layer-grouping order. Helical
         // arcs therefore create a Z group for every tessellated Z change.
         if (point[2] - previous[2]).abs() > EPS {
             out.change_z(point[2], line)?;
         }
-        out.push(previous, point, e_delta / steps as f64, state, line)?;
+        out.push(previous, point, e, state, line, true)?;
         out.group_has_lines = true;
-        previous = point;
     }
     Ok(())
+}
+
+/// Store one source record for a complete run of drawable canonical chords.
+/// Layer changes are indexed, not stored as a separate move for every chord.
+fn retain_arc<G: Geometry>(
+    out: &mut Builder<G>,
+    state: &State,
+    arc: ArcMotion,
+    start: [f64; 3],
+    end: [f64; 3],
+    e: f64,
+    line: usize,
+) -> Result<bool, ParseError> {
+    let travel = e <= EPS;
+    let numerator = if travel || state.feed <= 0. {
+        0.
+    } else {
+        (e * if state.volumetric_e {
+            1.
+        } else {
+            state.filament_area
+        }) * state.feed
+    };
+    // Every admitted chord is longer than EPS. The normal coordinate/feed
+    // domain guarantees this bound; otherwise validate the individual flows.
+    if !(numerator / (EPS * 60.)).is_finite() || !start.into_iter().all(supported_number) {
+        return Ok(false);
+    }
+
+    let mut bounds = Bounds {
+        min: start,
+        max: start,
+    };
+    let mut first_z = start[2];
+    let mut group_z = out.z;
+    let mut new_layers = 0u32;
+    for (i, (a, b)) in arc.chords(start, end, 0..arc.steps).enumerate() {
+        let moving = a.iter().zip(b).map(|(x, y)| (y - x).powi(2)).sum::<f64>() > EPS * EPS;
+        if !moving || !b.into_iter().all(supported_number) {
+            return Ok(false);
+        }
+        bounds.include(b);
+        if i == 0 {
+            first_z = b[2];
+            if (a[2] - b[2]).abs() > EPS && (!out.group_has_lines || (group_z - b[2]).abs() > EPS) {
+                group_z = b[2];
+            }
+        } else if (a[2] - b[2]).abs() > EPS && (group_z - b[2]).abs() > EPS {
+            new_layers += 1;
+            group_z = b[2];
+        }
+    }
+    if (first_z - start[2]).abs() > EPS {
+        out.change_z(first_z, line)?;
+    }
+    if out.index + new_layers as usize >= MAX_LAYERS {
+        return Err(error(
+            line,
+            "viewer limit: layer group limit exceeded (1,000,000)",
+        ));
+    }
+    let first = Segment {
+        start,
+        end,
+        layer_index: out.index,
+        is_travel: travel,
+        extrusion_type: if travel {
+            ExtrusionType::Travel
+        } else {
+            state.feature
+        },
+        feedrate: state.feed,
+        fan_speed: state.fan,
+        temperature: state.temp,
+        volumetric_flow: 0.,
+    };
+    let rising = new_layers == arc.steps - 1 && out.z.to_bits() == first_z.to_bits();
+    let layers = if new_layers == 0 {
+        ArcLayers::Flat
+    } else if rising {
+        ArcLayers::Each
+    } else {
+        ArcLayers::Mixed(out.z)
+    };
+    let group_bytes = if G::NEEDS_FLOW && matches!(layers, ArcLayers::Mixed(_)) {
+        new_layers as usize * 64
+    } else {
+        0
+    };
+    out.take_space(G::speculative_bytes(travel, true) + group_bytes, line)?;
+    if !out.geometry.source_arc(arc, first, numerator, layers) {
+        return Ok(false);
+    }
+    out.count += arc.steps as usize;
+    out.index += new_layers as usize;
+    out.z = group_z;
+    let total = out.bounds.get_or_insert(bounds);
+    total.include(bounds.min);
+    total.include(bounds.max);
+    out.group_has_lines = true;
+    Ok(true)
 }
 
 /// Recognizes PrusaSlicer names and common Cura/Orca equivalents.
@@ -1014,9 +1253,8 @@ pub fn parse_type_comment(comment: &str) -> Option<ExtrusionType> {
     )
 }
 
-fn split_comments(line: &str) -> (String, Vec<&str>) {
+fn strip_comments(line: &str, mut comment: impl FnMut(&str)) -> String {
     let mut code = String::with_capacity(line.len());
-    let mut comments = vec![];
     let mut depth = 0usize;
     let mut start = 0;
     let mut quoted = false;
@@ -1026,7 +1264,7 @@ fn split_comments(line: &str) -> (String, Vec<&str>) {
                 quoted = !quoted;
             }
             if ch == ';' && !quoted {
-                comments.push(&line[index..]);
+                comment(&line[index..]);
                 break;
             }
             if ch == '(' && !quoted {
@@ -1041,14 +1279,14 @@ fn split_comments(line: &str) -> (String, Vec<&str>) {
         } else if ch == ')' {
             depth -= 1;
             if depth == 0 {
-                comments.push(&line[start + 1..index]);
+                comment(&line[start + 1..index]);
             }
         }
     }
     if depth != 0 {
-        comments.push(&line[start + 1..]);
+        comment(&line[start + 1..]);
     }
-    (code, comments)
+    code
 }
 
 fn indentation(raw: &str) -> usize {
@@ -1096,6 +1334,7 @@ fn lex(code: &str, line: usize, words: &mut Words) -> Result<(), ParseError> {
     let bytes = code.as_bytes();
     words.items.clear();
     words.present = 0;
+    words.numbered = 0;
     let mut i = 0;
     let mut in_g29 = false;
     while i < bytes.len() {
@@ -1159,12 +1398,18 @@ fn lex(code: &str, line: usize, words: &mut Words) -> Result<(), ParseError> {
                     format!("missing number after {}", char::from(letter)),
                 ));
             }
-            let tail = code.get(start..).unwrap_or("").to_ascii_lowercase();
+            let tail = &bytes[start..];
+            let unsigned = match tail {
+                [b'+' | b'-', rest @ ..] => rest,
+                _ => tail,
+            };
             if b"XYZEFRIJK".contains(&letter)
-                && (tail.starts_with("nan")
-                    || tail.starts_with("inf")
-                    || tail.starts_with("+inf")
-                    || tail.starts_with("-inf"))
+                && (tail
+                    .get(..3)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(b"nan"))
+                    || unsigned
+                        .get(..3)
+                        .is_some_and(|v| v.eq_ignore_ascii_case(b"inf")))
             {
                 return Err(error(line, "non-finite numeric word"));
             }
@@ -1210,135 +1455,4 @@ fn lex(code: &str, line: usize, words: &mut Words) -> Result<(), ParseError> {
         validate_motion_words(words, line)?;
     }
     Ok(())
-}
-
-fn metadata(text: &str) -> (f64, f64, f64, f64, bool) {
-    let mut preset = (250.0, 210.0, 220.0);
-    let mut bed = None;
-    let mut height = None;
-    let mut diameter = 1.75;
-    let mut bed_approximation = false;
-    // Metadata lines either contain an assignment or an M862.3 command.
-    // Skip runs of numeric motion records with the vectorized byte search.
-    let mut remaining = text;
-    while let Some(hit) = memchr::memchr3(b'=', b'M', b'm', remaining.as_bytes()) {
-        let start = memchr::memrchr(b'\n', &remaining.as_bytes()[..hit]).map_or(0, |i| i + 1);
-        let end = memchr::memchr(b'\n', &remaining.as_bytes()[hit..])
-            .map_or(remaining.len(), |i| hit + i);
-        let raw = &remaining[start..end];
-        remaining = &remaining[(end + 1).min(remaining.len())..];
-        if raw.len() > MAX_LINE_BYTES {
-            continue;
-        }
-        let line = raw.trim();
-        if line
-            .get(..6)
-            .is_some_and(|s| s.eq_ignore_ascii_case("M862.3"))
-            && let Some(p) = line.find(['P', 'p'])
-        {
-            let name = line[p + 1..]
-                .trim()
-                .trim_matches('"')
-                .split(['"', ';', ' '])
-                .next()
-                .unwrap_or("");
-            if let Some(dim) = printer_preset(&name.to_ascii_uppercase()) {
-                preset = dim;
-            }
-        }
-        let comment = line.trim_start_matches(';').trim();
-        if let Some((key, value)) = comment.split_once('=') {
-            let key = key.trim().to_ascii_lowercase();
-            let value = value.trim();
-            match key.as_str() {
-                "bed_shape" | "print_bed_shape" | "printable_area" => {
-                    let points: Vec<[f64; 2]> = value
-                        .split(',')
-                        .filter_map(|p| {
-                            let (x, y) = p.trim().split_once('x')?;
-                            Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
-                        })
-                        .collect();
-                    if points.len() >= 3
-                        && points
-                            .iter()
-                            .flatten()
-                            .all(|v| v.is_finite() && v.abs() <= 1e6)
-                    {
-                        let minx = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
-                        let maxx = points
-                            .iter()
-                            .map(|p| p[0])
-                            .fold(f64::NEG_INFINITY, f64::max);
-                        let miny = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
-                        let maxy = points
-                            .iter()
-                            .map(|p| p[1])
-                            .fold(f64::NEG_INFINITY, f64::max);
-                        if maxx > minx && maxy > miny {
-                            bed = Some((maxx - minx, maxy - miny));
-                            bed_approximation = minx.abs() > EPS
-                                || miny.abs() > EPS
-                                || points.iter().any(|p| {
-                                    !((p[0] == minx || p[0] == maxx)
-                                        && (p[1] == miny || p[1] == maxy))
-                                })
-                                || [[minx, miny], [minx, maxy], [maxx, miny], [maxx, maxy]]
-                                    .iter()
-                                    .any(|corner| !points.contains(corner));
-                        }
-                    }
-                }
-                "max_print_height" | "machine_height" | "printable_height" => {
-                    if let Ok(v) = value.parse::<f64>()
-                        && v.is_finite()
-                        && v > 0.0
-                        && v <= 1e6
-                    {
-                        height = Some(v);
-                    }
-                }
-                "filament_diameter" => {
-                    if let Ok(v) = value
-                        .split([',', ';'])
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .parse::<f64>()
-                        && v.is_finite()
-                        && v > 0.0
-                        && v <= 100.0
-                    {
-                        diameter = v;
-                    }
-                }
-                "printer_model" => {
-                    if let Some(dim) = printer_preset(&value.to_ascii_uppercase()) {
-                        preset = dim;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let (bx, by) = bed.unwrap_or((preset.0, preset.1));
-    (
-        bx,
-        by,
-        height.unwrap_or(preset.2),
-        diameter,
-        bed_approximation,
-    )
-}
-
-fn printer_preset(name: &str) -> Option<(f64, f64, f64)> {
-    match name {
-        "COREONE" | "COREONEHF" | "COREONE+" | "CORE ONE" => Some((250.0, 220.0, 250.0)),
-        "COREONEL" | "CORE ONE L" => Some((300.0, 300.0, 330.0)),
-        "MK4" | "MK4S" | "MK3.9" | "MK3.9S" => Some((250.0, 210.0, 220.0)),
-        "MK3" | "MK3S" | "MK3S+" => Some((250.0, 210.0, 210.0)),
-        "MINI" | "MINI+" => Some((180.0, 180.0, 180.0)),
-        "XL" | "XL2" | "XL5" => Some((360.0, 360.0, 360.0)),
-        _ => None,
-    }
 }

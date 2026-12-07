@@ -3,11 +3,37 @@ use super::{Band, Raster, RenderError, ScreenPoint};
 
 pub(super) type Line<C> = ([ScreenPoint; 2], C);
 
+/// Bound the output of one projection task, not just its number of source moves.
+pub(super) const MAX_LINES: usize = 4096;
+
 pub(super) fn draw<S: Sync, C: Copy + Send + Sync>(
     raster: &mut Raster,
     width: f64,
     chunks: &[S],
     project: impl Fn(&S, &mut Vec<Line<C>>) -> Result<(), RenderError> + Sync,
+    paint: impl Fn(&mut Band<'_>, u32, Line<C>, &S) + Sync,
+) -> Result<(), RenderError> {
+    draw_paged(
+        raster,
+        width,
+        chunks,
+        MAX_LINES,
+        |chunk, _: &mut (), lines| {
+            project(chunk, lines)?;
+            Ok(true)
+        },
+        paint,
+    )
+}
+
+/// A producer may pause inside a source move. Paint its complete prefix and
+/// resume it before painting any subsequent producer, including at equal depth.
+pub(super) fn draw_paged<S: Sync, C: Copy + Send + Sync, R: Default + Send + Sync>(
+    raster: &mut Raster,
+    width: f64,
+    chunks: &[S],
+    limit: usize,
+    project: impl Fn(&S, &mut R, &mut Vec<Line<C>>) -> Result<bool, RenderError> + Sync,
     paint: impl Fn(&mut Band<'_>, u32, Line<C>, &S) + Sync,
 ) -> Result<(), RenderError> {
     use rayon::prelude::*;
@@ -25,38 +51,52 @@ pub(super) fn draw<S: Sync, C: Copy + Send + Sync>(
         }
     };
     let radius = width * 0.5;
-    let mut scratch: Vec<_> = (0..chunks.len().min(32))
-        .map(|_| (Vec::new(), Vec::new()))
-        .collect();
-    for part in chunks.chunks(32) {
-        let batches = &mut scratch[..part.len()];
-        batches
-            .par_iter_mut()
-            .zip(part)
-            .try_for_each(|((lines, index), chunk)| {
-                lines.clear();
-                project(chunk, lines)?;
-                let packets = lines.len().div_ceil(PACKET);
-                index.clear();
-                index.resize(packets * bins, 0u32);
-                for (i, ([a, b], _)) in lines.iter().enumerate() {
-                    let lo = a.y.min(b.y);
-                    let hi = a.y.max(b.y);
-                    // Count rows by their pixel centers, as in Band::line.
-                    // Keep a rounding margin for clipping in band coordinates.
-                    let slack = 16. * f64::EPSILON * (lo.abs() + hi.abs() + h as f64);
-                    let first = bin((lo - radius - slack) as usize).min(bins);
-                    let end = bin(((hi + radius + 1. + slack) as usize).min(h) + rows - 1);
-                    if first < end {
-                        let packet = i / PACKET;
-                        let bit = 1 << (i % PACKET);
-                        for bin in first..end {
-                            index[bin * packets + packet] |= bit;
-                        }
+    // Both projected lines and the packet masks live until these row bands have
+    // been painted. Share a byte budget across workers, independent of resolution.
+    let task_bytes =
+        limit * size_of::<Line<C>>() + limit.div_ceil(PACKET) * bins * size_of::<u32>();
+    let wave = (20 * 1024 * 1024 / task_bytes).clamp(1, 32);
+    // Reserve the maxima exactly once: capacity doubling between waves can
+    // otherwise overshoot the ledger even though every line count is bounded.
+    let mut scratch: Vec<_> = (0..chunks.len().min(wave))
+        .map(|_| {
+            let mut lines = Vec::new();
+            let mut mask = Vec::new();
+            lines
+                .try_reserve_exact(limit)
+                .and_then(|_| mask.try_reserve_exact(limit.div_ceil(PACKET) * bins))
+                .map_err(|e| RenderError(format!("projection buffer allocation failed: {e}")))?;
+            Ok((lines, mask, R::default(), false))
+        })
+        .collect::<Result<_, RenderError>>()?;
+    type Scratch<C, R> = (Vec<Line<C>>, Vec<u32>, R, bool);
+    let fill =
+        |(lines, index, cursor, done): &mut Scratch<C, R>, chunk: &S| -> Result<(), RenderError> {
+            lines.clear();
+            *done = project(chunk, cursor, lines)?;
+            debug_assert!(lines.len() <= limit);
+            let packets = lines.len().div_ceil(PACKET);
+            index.clear();
+            index.resize(packets * bins, 0u32);
+            for (i, ([a, b], _)) in lines.iter().enumerate() {
+                let lo = a.y.min(b.y);
+                let hi = a.y.max(b.y);
+                // Count rows by their pixel centers, as in Band::line.
+                // Keep a rounding margin for clipping in band coordinates.
+                let slack = 16. * f64::EPSILON * (lo.abs() + hi.abs() + h as f64);
+                let first = bin((lo - radius - slack) as usize).min(bins);
+                let end = bin(((hi + radius + 1. + slack) as usize).min(h) + rows - 1);
+                if first < end {
+                    let packet = i / PACKET;
+                    let bit = 1 << (i % PACKET);
+                    for bin in first..end {
+                        index[bin * packets + packet] |= bit;
                     }
                 }
-                Ok::<_, RenderError>(())
-            })?;
+            }
+            Ok(())
+        };
+    let mut draw = |batches: &[Scratch<C, R>], part: &[S]| {
         raster
             .frame
             .rgba
@@ -72,7 +112,7 @@ pub(super) fn draw<S: Sync, C: Copy + Send + Sync>(
                     rgba,
                     depth,
                 };
-                for ((lines, index), chunk) in batches.iter().zip(part) {
+                for ((lines, index, _, _), chunk) in batches.iter().zip(part) {
                     let n = lines.len().div_ceil(PACKET);
                     for (packet, mut mask) in index[i * n..(i + 1) * n].iter().copied().enumerate()
                     {
@@ -84,6 +124,30 @@ pub(super) fn draw<S: Sync, C: Copy + Send + Sync>(
                     }
                 }
             });
+    };
+    for part in chunks.chunks(wave) {
+        let batches = &mut scratch[..part.len()];
+        batches
+            .par_iter_mut()
+            .zip(part)
+            .try_for_each(|(batch, s)| {
+                batch.2 = R::default();
+                fill(batch, s)
+            })?;
+        let mut first = 0;
+        for i in 0..batches.len() {
+            if !batches[i].3 {
+                draw(&batches[first..=i], &part[first..=i]);
+                while !batches[i].3 {
+                    fill(&mut batches[i], &part[i])?;
+                    draw(&batches[i..=i], &part[i..=i]);
+                }
+                first = i + 1;
+            }
+        }
+        if first < batches.len() {
+            draw(&batches[first..], &part[first..]);
+        }
     }
     Ok(())
 }

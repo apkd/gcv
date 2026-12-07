@@ -1,6 +1,7 @@
 //! Command-line interface. Export and statistics work with `--no-default-features`.
 use crate::{
     camera::{Camera, CameraPreset},
+    parser::ParseLimits,
     renderer::{self, RenderOptions},
     save_png,
     types::ColorMode,
@@ -74,6 +75,9 @@ pub struct Args {
     /// Print machine-readable JSON statistics and exit
     #[arg(long)]
     pub stats: bool,
+    /// Maximum logical toolpath segments to process (does not reserve memory)
+    #[arg(long, default_value_t = ParseLimits::default().max_segments)]
+    pub max_segments: usize,
     /// Fail if the parser reports unsupported or approximate commands
     #[arg(long)]
     pub strict: bool,
@@ -212,14 +216,28 @@ fn check_selection(
 
 pub fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let options = args.render_options()?;
-    let mut info = args.print_info.then(crate::print_info::Collector::default);
+    let limits = ParseLimits {
+        max_segments: args.max_segments,
+    };
+    if args.stats {
+        let print = stats::load(&args.file, limits)?;
+        check_selection(&args, print.layers, &print.diagnostics)?;
+        stats::write(&print, &args.file, std::io::stdout().lock())?;
+        return Ok(());
+    }
     if let Some(destination) = &args.export {
+        let mut info = args.print_info.then(crate::print_info::Collector::default);
         if options.color_mode == ColorMode::Feature
             && !options.show_travel
             && options.layer_min == 0
             && options.layer_max.is_none()
         {
-            let print = crate::load_with(&args.file, info.as_mut(), crate::parser::parse_features)?;
+            let print = crate::load_print(
+                &args.file,
+                info.as_mut(),
+                limits,
+                crate::geometry::FeaturePaths::default,
+            )?;
             check_selection(&args, print.layers, &print.diagnostics)?;
             report(print.layers, print.segments, print.bed, &print.diagnostics);
             return export(
@@ -227,8 +245,15 @@ pub fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 destination,
             );
         }
-        let print = crate::load_with(&args.file, info.as_mut(), |text, info| {
-            crate::parser::parse_preview(text, info, options.color_mode)
+        let end = options
+            .layer_max
+            .map_or(usize::MAX, |n| n.saturating_add(1));
+        let print = crate::load_print(&args.file, info.as_mut(), limits, || {
+            crate::geometry::PreviewPaths::selected(
+                options.color_mode,
+                options.layer_min..end,
+                options.show_travel,
+            )
         })?;
         check_selection(&args, print.layers, &print.diagnostics)?;
         report(print.layers, print.segments, print.bed, &print.diagnostics);
@@ -237,21 +262,17 @@ pub fn run(args: Args) -> Result<(), Box<dyn Error>> {
             destination,
         );
     }
-    let toolpath = crate::load_with(&args.file, info.as_mut(), crate::parser::parse_compact)?;
-    check_selection(&args, toolpath.total_layers(), &toolpath.diagnostics)?;
-    if args.stats {
-        stats::write(&toolpath, &args.file, std::io::stdout().lock())?;
-        return Ok(());
-    }
-    report(
-        toolpath.total_layers(),
-        toolpath.total_segments(),
-        [toolpath.bed_x, toolpath.bed_y],
-        &toolpath.diagnostics,
-    );
     #[cfg(feature = "gui")]
     {
-        crate::gui::run_print(toolpath, args.file, options, args.scale as f32)
+        let toolpath = crate::load_compact_with_limits(&args.file, limits)?;
+        check_selection(&args, toolpath.total_layers(), &toolpath.diagnostics)?;
+        report(
+            toolpath.total_layers(),
+            toolpath.total_segments(),
+            [toolpath.bed_x, toolpath.bed_y],
+            &toolpath.diagnostics,
+        );
+        crate::gui::run_compact(toolpath, args.file, options, args.scale as f32, limits)
             .map_err(|e| format!("desktop viewer: {e}"))?;
         Ok(())
     }

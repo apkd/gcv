@@ -1,8 +1,10 @@
-//! A detailed PNG needs one color value per chord. Keep endpoints and layer
-//! boundaries in their parser sections so joining workers moves no geometry.
-use super::{Geometry, Vertices};
+//! A ranged export retains only visible source moves and the scalar selected
+//! for this image. Legend/range observations still cover the entire print.
+#[cfg(test)]
+use super::detailed::Chunk;
+use super::{ArcLayers, DetailedLayers, Geometry, motion::ArcMotion};
 use crate::{
-    colors::segment_value,
+    colors::{PreviewColors, segment_value},
     types::{ColorMode, ExtrusionType, Segment},
 };
 use std::ops::Range;
@@ -27,80 +29,177 @@ impl PreviewLine {
         }
     }
 }
-struct Chord {
-    vertex: u32,
-    feature: ExtrusionType,
-    travel: bool,
-    value: f64,
-}
-#[derive(Default)]
-struct Batch {
-    vertices: Vertices,
-    chords: Vec<Chord>,
-    ends: Vec<usize>,
-}
+
 #[derive(Clone, Copy)]
-pub(crate) struct Chunk<'a>(&'a Vertices, &'a [Chord]);
-impl<'a> Chunk<'a> {
-    pub fn values(self) -> impl Iterator<Item = (ExtrusionType, bool, f64)> + 'a {
-        self.1.iter().map(|c| (c.feature, c.travel, c.value))
-    }
+#[cfg(test)]
+pub(crate) struct PreviewChunk<'a>(Chunk<'a>, ColorMode);
+#[cfg(test)]
+impl<'a> PreviewChunk<'a> {
     pub fn lines(self) -> impl ExactSizeIterator<Item = PreviewLine> + 'a {
-        self.1.iter().map(move |c| {
-            let [start, end] = self.0.endpoints(c.vertex);
-            PreviewLine {
-                start,
-                end,
-                feature: c.feature,
-                travel: c.travel,
-                value: c.value,
-            }
-        })
+        self.0
+            .segments()
+            .map(move |s| PreviewLine::from_segment(&s, self.1))
     }
 }
 pub(crate) struct PreviewPaths {
     mode: ColorMode,
-    batches: Vec<Batch>,
+    select: Range<usize>,
+    travel: bool,
+    current: usize,
+    colors: PreviewColors,
+    data: DetailedLayers,
 }
 impl PreviewPaths {
+    #[cfg(test)]
     pub fn new(mode: ColorMode) -> Self {
+        Self::selected(mode, 0..usize::MAX, true)
+    }
+    pub fn selected(mode: ColorMode, select: Range<usize>, travel: bool) -> Self {
         Self {
             mode,
-            batches: vec![Batch::default()],
+            select,
+            travel,
+            current: 0,
+            colors: PreviewColors::new(mode),
+            data: DetailedLayers::default(),
         }
     }
-
-    pub fn chunks(&self, layers: Range<usize>) -> impl Iterator<Item = Chunk<'_>> {
-        let mut base = 0;
-        self.batches.iter().flat_map(move |b| {
-            // The last unfinished layer can continue into the next batch.
-            let start = |layer: usize| match layer.saturating_sub(base) {
-                0 => 0,
-                i => b.ends.get(i - 1).copied().unwrap_or(b.chords.len()),
-            };
-            let selected = &b.chords[start(layers.start)..start(layers.end)];
-            base += b.ends.len();
-            selected.chunks(4096).map(|chunk| Chunk(&b.vertices, chunk))
-        })
+    pub fn colors(&self) -> &PreviewColors {
+        &self.colors
+    }
+    pub fn detailed(&self) -> &DetailedLayers {
+        &self.data
+    }
+    #[cfg(test)]
+    pub fn chunks(&self, layers: Range<usize>) -> impl Iterator<Item = PreviewChunk<'_>> {
+        self.data.chunks(layers).map(|c| PreviewChunk(c, self.mode))
+    }
+    fn select_fields(&self, s: &mut Segment) {
+        if self.mode != ColorMode::Flow {
+            s.volumetric_flow = 0.;
+        }
+        if self.mode != ColorMode::Speed {
+            s.feedrate = 0.;
+        }
+        if self.mode != ColorMode::Fan {
+            s.fan_speed = 0.;
+        }
+        if self.mode != ColorMode::Temperature {
+            s.temperature = 0.;
+        }
     }
 }
 impl Geometry for PreviewPaths {
     const NEEDS_FLOW: bool = true;
-    fn segment(&mut self, s: Segment) {
-        let b = self.batches.last_mut().unwrap();
-        let vertex = b.vertices.push(s.start, s.end);
-        b.chords.push(Chord {
-            vertex,
-            feature: s.extrusion_type,
-            travel: s.is_travel,
-            value: segment_value(&s, self.mode),
-        });
+    const ORDERED: bool = true;
+    const SOURCE_ARCS: bool = true;
+    fn segment(&mut self, mut s: Segment) {
+        self.colors
+            .observe(s.extrusion_type, s.is_travel, segment_value(&s, self.mode));
+        if self.select.contains(&self.current) && (self.travel || !s.is_travel) {
+            self.select_fields(&mut s);
+            self.data.segment(s);
+        }
     }
-    fn end_layer(&mut self, _: f64) {
-        let b = self.batches.last_mut().unwrap();
-        b.ends.push(b.chords.len());
+    fn end_layer(&mut self, z: f64) {
+        if self.select.contains(&self.current) {
+            self.data.end_layer(z);
+        } else {
+            self.data.skip_empty_groups(1);
+        }
+        self.current += 1;
+    }
+    fn source_arc(
+        &mut self,
+        a: ArcMotion,
+        mut s: Segment,
+        numerator: f64,
+        layers: ArcLayers,
+    ) -> bool {
+        let groups = match layers {
+            ArcLayers::Flat => 0,
+            ArcLayers::Each => a.steps as usize - 1,
+            ArcLayers::Mixed(z) => a.group_runs(s.start, s.end, z).map(|g| g.len()).sum(),
+        };
+        // Even a selection strictly inside a million-chord helix needs only
+        // this one source record. The layer index clips its chord interval at
+        // draw time, with no materialized prefix or suffix.
+        let visible = (self.travel || !s.is_travel)
+            && self.select.start <= self.current + groups
+            && self.select.end > self.current;
+        if !s.is_travel
+            && ((self.mode == ColorMode::Flow && numerator != 0.)
+                || (self.mode == ColorMode::Height && (a.plane[2] != 2 || s.start[2] != s.end[2])))
+        {
+            let mut chord = s.clone();
+            for (p, q) in a.chords(s.start, s.end, 0..a.steps) {
+                chord.start = p;
+                chord.end = q;
+                if self.mode == ColorMode::Flow {
+                    chord.volumetric_flow = numerator / (chord.length() * 60.);
+                }
+                self.colors.observe(
+                    chord.extrusion_type,
+                    false,
+                    segment_value(&chord, self.mode),
+                );
+            }
+        } else {
+            self.colors.observe_n(
+                s.extrusion_type,
+                s.is_travel,
+                segment_value(&s, self.mode),
+                a.steps as usize,
+            );
+        }
+        if visible {
+            self.select_fields(&mut s);
+            self.data.source_arc(
+                a,
+                s,
+                if self.mode == ColorMode::Flow {
+                    numerator
+                } else {
+                    0.
+                },
+                layers,
+            );
+        } else {
+            self.data.skip_empty_groups(groups);
+        }
+        self.current += groups;
+        true
     }
     fn append_section(&mut self, part: Self) {
-        self.batches.extend(part.batches);
+        self.current += part.current;
+        self.colors.merge(&part.colors);
+        self.data.append_section(part.data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_partial_helix_is_selected_without_storing_its_chords() {
+        let text = "M83\nG3 I1 P100 Z5 E4 F600";
+        let full = crate::parser::parse_gcode(text).unwrap();
+        let layers = full.total_layers() / 4..full.total_layers() * 3 / 4;
+        let expected = full.layers.range(layers.clone());
+        let mut source = crate::input::Source::bytes(text.as_bytes(), None).unwrap();
+        let print = crate::parser::interpret_source(&mut source, None, Default::default(), || {
+            PreviewPaths::selected(ColorMode::Flow, layers.clone(), true)
+        })
+        .unwrap();
+        let selected = print.geometry.detailed();
+        assert!(selected.allocated_bytes() < expected.len() * size_of::<[f64; 2]>());
+        let fields = |s: &Segment| (s.start, s.end, s.layer_index, s.volumetric_flow.to_bits());
+        assert!(
+            selected
+                .chunks(layers)
+                .flat_map(|c| c.segments())
+                .map(|s| fields(&s))
+                .eq(expected.iter().map(fields))
+        );
     }
 }

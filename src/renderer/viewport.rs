@@ -7,14 +7,16 @@ use super::{Pass, Projection, RenderOptions, bed_lines, glyph};
 use crate::{
     colors::{self, BACKGROUND},
     geometry::DetailedPrint,
-    types::{ColorMode, ExtrusionType},
+    types::{Bounds, ColorMode, ExtrusionType},
 };
+use detail::{Draw, Pool};
 use eframe::{
     egui,
     egui_wgpu::RenderState,
     wgpu::{self, util::DeviceExt},
 };
-use scene::{Scene, Stroke};
+use rayon::prelude::*;
+use scene::{Mesh, Scene, Vertex};
 use std::sync::Arc;
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -38,6 +40,19 @@ pub(crate) struct Model {
 }
 
 impl Model {
+    pub(crate) fn export_colors(
+        &self,
+        o: &RenderOptions,
+    ) -> ((f64, f64), Vec<colors::LegendEntry>) {
+        (
+            self.scene.ranges.range(o.color_mode),
+            if o.show_legend {
+                self.legends.get(o.color_mode, o.show_travel).to_vec()
+            } else {
+                Vec::new()
+            },
+        )
+    }
     pub fn new(
         device: &wgpu::Device,
         data: impl Into<DetailedPrint>,
@@ -45,8 +60,8 @@ impl Model {
     ) -> Self {
         let data = data.into();
         let (ranges, legends) = colors::Legends::collect(&data);
-        let scene = Scene::upload(device, &data, &ranges, support_opacity);
-        let mut strokes = Vec::new();
+        let scene = Scene::new(&data, ranges, support_opacity);
+        let mut strokes = Mesh::new();
         let labels = bed_lines(
             [data.bed_x, data.bed_y],
             |[a, b], [r, g, bl], w, opacity| {
@@ -60,26 +75,25 @@ impl Model {
                     (w * 10.).round() as u8,
                     3,
                 ];
-                strokes.push(Stroke::new(a, b, scene.origin, style));
+                strokes.push(a.map(|x| x as f32), b.map(|x| x as f32), style);
             },
         );
         for (p, label, [r, g, b]) in labels {
             for (y, bits) in glyph(label.chars().next().unwrap()).into_iter().enumerate() {
                 for x in 0..5 {
                     if bits & (1 << (4 - x)) != 0 {
-                        strokes.push(Stroke::new(
-                            p,
-                            p,
-                            scene.origin,
+                        strokes.push(
+                            p.map(|x| x as f32),
+                            p.map(|x| x as f32),
                             [r, g, b, 255, x, y as u8, 10, 4],
-                        ));
+                        );
                     }
                 }
             }
         }
         let bed = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("print bed"),
-            contents: bytemuck::cast_slice(&strokes),
+            contents: bytemuck::cast_slice(&strokes.vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
         Self {
@@ -87,7 +101,7 @@ impl Model {
             legends,
             scene,
             bed,
-            bed_lines: strokes.len() as u32,
+            bed_lines: strokes.vertices.len() as u32 - 1,
         }
     }
 }
@@ -102,6 +116,25 @@ pub(crate) struct Viewport {
     extrusion: wgpu::RenderPipeline,
     translucent: wgpu::RenderPipeline,
     target: Option<Target>,
+    pool: Pool,
+    origin_layout: wgpu::BindGroupLayout,
+    bed_origin: wgpu::BindGroup,
+    frame: u64,
+    fit: Option<Fit>,
+}
+
+#[derive(PartialEq)]
+struct FitKey {
+    scene: u64,
+    raw: std::ops::Range<usize>,
+    size: [u32; 2],
+    angles: [f64; 2],
+    visibility: [bool; 3],
+}
+struct Fit {
+    key: FitKey,
+    world: Option<Bounds>,
+    screen: super::framing::ScreenBounds,
 }
 
 impl Viewport {
@@ -156,18 +189,51 @@ impl Viewport {
                 },
             ],
         });
+        let origin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("page origin"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(32),
+                },
+                count: None,
+            }],
+        });
+        let bed_zero = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bed origin"),
+            contents: &[0; 32],
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bed_origin = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &origin_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: bed_zero.as_entire_binding(),
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[&layout, &origin_layout],
             push_constant_ranges: &[],
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("viewport/strokes.wgsl"));
         let pipeline = |vertex, fragment, depth_write| {
-            let buffers = [wgpu::VertexBufferLayout {
-                array_stride: size_of::<Stroke>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Uint8x4,3=>Uint8x4],
-            }];
+            let buffers = [
+                wgpu::VertexBufferLayout {
+                    array_stride: size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,2=>Uint8x4,3=>Uint8x4],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![1=>Float32x3],
+                },
+            ];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(vertex),
                 layout: Some(&pipeline_layout),
@@ -216,6 +282,11 @@ impl Viewport {
             extrusion,
             translucent,
             target: None,
+            origin_layout,
+            bed_origin,
+            pool: Pool::default(),
+            frame: 0,
+            fit: None,
         }
     }
 
@@ -313,20 +384,36 @@ impl Viewport {
             return Ok(self.target.as_ref().unwrap().id);
         }
         let data = &model.data;
-        let layers = o.layers(data.total_layers());
-        let selection = model.scene.selection(data, layers.clone(), o.show_travel);
+        let raw = data.layers.layer_range(o.layers(data.total_layers()));
         let bed = [data.bed_x, data.bed_y];
-        let p = Projection::framed(
-            selection.as_ref().map(|s| s.bounds()),
-            bed,
-            o,
-            None,
-            |p, screen| {
+        let key = FitKey {
+            scene: model.scene.id,
+            raw: raw.clone(),
+            size,
+            angles: [o.camera.azimuth_deg, o.camera.elevation_deg],
+            visibility: [o.show_travel, o.show_bed, o.camera.perspective],
+        };
+        // The fit scans the silhouette in camera coordinates. Pan and zoom
+        // only affect the final pixel placement, so neither needs a geometry scan.
+        let p = if let Some(fit) = self.fit.as_ref().filter(|fit| fit.key == key) {
+            Projection::framed(fit.world, bed, o, None, |_, s| *s = fit.screen)?
+        } else {
+            let selection = model.scene.selection(data, raw.clone(), o.show_travel);
+            let world = selection.as_ref().map(|s| s.bounds());
+            let mut projected = Default::default();
+            let p = Projection::framed(world, bed, o, None, |p, screen| {
                 if let Some(subject) = selection {
                     subject.project(p, screen);
                 }
-            },
-        )?;
+                projected = *screen;
+            })?;
+            self.fit = Some(Fit {
+                key,
+                world,
+                screen: projected,
+            });
+            p
+        };
         let vec4 = |v: [f64; 3], w: f64| [v[0] as f32, v[1] as f32, v[2] as f32, w as f32];
         // Reversed floating-point depth preserves precision in perspective even
         // when a distant purge line makes the visible depth range unusually large.
@@ -344,18 +431,12 @@ impl Viewport {
                 })
                 .sum::<f64>()
             + 1.;
-        let error = if moving {
-            // arc_tolerance bounds a quarter pixel. Allow two pixels while
-            // moving, then restore every original stroke when the camera stops.
-            (8. * super::features::arc_tolerance(&p, model.scene.object_bounds)) as f32
-        } else {
-            0.
-        };
+        let center = p.center.map(|x| x as f32 as f64);
         let uniforms = [
             vec4(p.basis[0], p.scale),
             vec4(p.basis[1], p.near),
             vec4(p.basis[2], 1. / far),
-            vec4(super::subtract(p.center, model.scene.origin), p.distance),
+            vec4(center, p.distance),
             [
                 o.width as f32,
                 o.height as f32,
@@ -369,7 +450,7 @@ impl Viewport {
                 model.scene.support_opacity as f32,
             ],
             [bed[0] as f32, bed[1] as f32, 0., 0.],
-            vec4(model.scene.origin, 0.),
+            vec4(super::subtract(p.center, center), 0.),
         ];
         self.state
             .queue
@@ -378,11 +459,85 @@ impl Viewport {
         {
             self.drawn_strokes = 0;
         }
+        self.frame += 1;
+        let scene = &model.scene;
+        let mut draws = Vec::new();
+        let mut first = true;
+        let view = scene::View {
+            p: &p,
+            moving,
+            frame: self.frame,
+            size,
+            width: o.line_width,
+        };
+        let pages = &scene.pages[scene.pages.partition_point(|p| p.raw.end <= raw.start)
+            ..scene.pages.partition_point(|p| p.raw.start < raw.end)];
+        for kind in Pass::visible(scene.support_opacity, o.show_travel) {
+            // Even when every source page is cold, workers may only materialize
+            // this small window. Submit the results in their original order.
+            for window in pages.chunks(4) {
+                let mut jobs: Vec<_> = window
+                    .iter()
+                    .filter_map(|page| {
+                        let req = page.request(scene.id, &raw, kind, &view)?;
+                        let cold = !self.pool.contains(req.key);
+                        Some((page, req, cold, None))
+                    })
+                    .collect();
+                if jobs.iter().any(|j| j.2) {
+                    jobs.par_iter_mut().for_each(|(page, req, cold, mesh)| {
+                        if *cold {
+                            *mesh = Some(scene.build(data, page, req, &p));
+                        }
+                    });
+                }
+                for (page, req, _, mesh) in jobs {
+                    if let Some(draw) = self.pool.get(req.key) {
+                        draws.push(draw);
+                        continue;
+                    }
+                    let mesh = mesh.unwrap_or_else(|| scene.build(data, page, &req, &p));
+                    if mesh.vertices.is_empty() {
+                        continue;
+                    }
+                    let draw = loop {
+                        if let Some(draw) = self.pool.insert(
+                            &self.state.device,
+                            &self.origin_layout,
+                            req.key,
+                            req.origin,
+                            &mesh,
+                        ) {
+                            break draw;
+                        }
+                        // Pending draws still reference these ranges. Execute them
+                        // before overwriting vertices, keeping color and depth.
+                        self.submit(model, o, &draws, first, false);
+                        first = false;
+                        draws.clear();
+                    };
+                    draws.push(draw);
+                }
+            }
+        }
+        self.submit(model, o, &draws, first, true);
+        Ok(self.target.as_ref().unwrap().id)
+    }
+
+    fn submit(
+        &mut self,
+        model: &Model,
+        o: &RenderOptions,
+        draws: &[Draw],
+        first: bool,
+        last: bool,
+    ) {
         let target = self.target.as_ref().unwrap();
         let mut enc = self
             .state
             .device
             .create_command_encoder(&Default::default());
+        self.pool.copy(&mut enc);
         {
             let [r, g, b] = BACKGROUND.map(|v| f64::from(v) / 255.);
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -391,15 +546,27 @@ impl Viewport {
                     view: &target.color,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1. }),
+                        load: if first {
+                            wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1. })
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &target.depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.),
-                        store: wgpu::StoreOp::Discard,
+                        load: if first {
+                            wgpu::LoadOp::Clear(0.)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
+                        store: if last {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     }),
                     stencil_ops: None,
                 }),
@@ -407,39 +574,35 @@ impl Viewport {
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.bind, &[]);
-            if o.show_bed {
+            if first && o.show_bed {
+                pass.set_bind_group(1, &self.bed_origin, &[0]);
                 pass.set_pipeline(&self.plate);
                 pass.draw(0..4, 0..1);
                 pass.set_pipeline(&self.extrusion);
                 pass.set_vertex_buffer(0, model.bed.slice(..));
+                pass.set_vertex_buffer(1, model.bed.slice(size_of::<Vertex>() as u64..));
                 pass.draw(0..4, 0..model.bed_lines);
             }
-            for kind in Pass::visible(model.scene.support_opacity, o.show_travel) {
-                pass.set_pipeline(if kind == Pass::Opaque {
+            for &draw in draws {
+                pass.set_pipeline(if draw.pass == Pass::Opaque as u8 {
                     &self.extrusion
                 } else {
                     &self.translucent
                 });
-                for (batch, range) in model.scene.draws(layers.clone(), kind) {
-                    batch.draw(range, error, |buffer, range| {
-                        #[cfg(test)]
-                        {
-                            self.drawn_strokes += range.end - range.start;
-                        }
-                        pass.set_vertex_buffer(0, buffer.slice(..));
-                        pass.draw(0..4, range);
-                    });
+                #[cfg(test)]
+                {
+                    self.drawn_strokes += draw.strokes;
                 }
+                draw.render(&mut pass, &self.pool);
             }
         }
-        if let Some(copy) = &target.sampled_copy {
+        if last && let Some(copy) = &target.sampled_copy {
             enc.copy_texture_to_texture(
                 target.image.as_image_copy(),
                 copy.as_image_copy(),
                 target.image.size(),
             );
         }
-        self.state.queue.submit([enc.finish()]);
-        Ok(target.id)
+        self.pool.submitted(self.state.queue.submit([enc.finish()]));
     }
 }

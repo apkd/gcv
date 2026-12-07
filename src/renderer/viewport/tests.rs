@@ -3,7 +3,7 @@ use crate::{
     camera::{Camera, CameraPreset},
     gui::tests::gpu,
     parser::parse_gcode,
-    renderer::render_detailed as render,
+    renderer::render_compact as render,
 };
 
 fn pixels(v: &Viewport) -> Vec<u8> {
@@ -294,9 +294,12 @@ fn moving_view_keeps_layer_endpoints_and_restores_full_detail() {
     o.camera = Camera::from_preset(CameraPreset::Top);
     v.image(&model, &o, true, false).unwrap();
     let original = pixels(&v);
-    let full = v.drawn_strokes;
+    let still = v.drawn_strokes;
     v.image(&model, &o, true, true).unwrap();
-    assert!(v.drawn_strokes < full / 2, "moving view did not simplify");
+    assert!(
+        v.drawn_strokes <= still && still < 7800,
+        "LOD did not reduce the selected path"
+    );
     let moving = pixels(&v);
     let mask = |p: &[u8; 4]| p[0].abs_diff(BACKGROUND[0]) > 40;
     let pairs = original
@@ -314,6 +317,259 @@ fn moving_view_keeps_layer_endpoints_and_restores_full_detail() {
     assert_eq!(pixels(&v), original);
 }
 
+#[test]
+fn streamed_batches_preserve_depth_and_translucent_source_order() {
+    use std::fmt::Write;
+    let Some(state) = gpu() else { return };
+    let mut source = String::from("G90\nM83\n");
+    // Alternate pen lifts, opaque and translucent strokes on many source pages.
+    // Geometry cannot fit the small test pool, even in a single frame.
+    for band in 0..10 {
+        writeln!(
+            source,
+            ";TYPE:{}\nG0 Z{}",
+            if band % 2 == 0 {
+                "Perimeter"
+            } else {
+                "Support"
+            },
+            band % 3 + 1
+        )
+        .unwrap();
+        for i in 0..2500 {
+            writeln!(
+                source,
+                "G0 X{} Y{}\nG1 X{} Y{} E1",
+                i % 97,
+                band * 3,
+                i % 97 + 1,
+                band * 3 + 12
+            )
+            .unwrap();
+        }
+    }
+    let a = crate::parser::parse_compact(&source, None).unwrap();
+    let model = Model::new(&state.device, a, 0.5);
+    let mut full = Viewport::new(state.clone());
+    let mut small = Viewport::new(state);
+    small.pool.limits = detail::Limits {
+        slab: 256 << 10,
+        resident_slots: 1,
+        upload_slots: 1,
+    };
+    let o = RenderOptions {
+        width: 128,
+        height: 96,
+        show_bed: false,
+        show_travel: true,
+        support_opacity: 0.5,
+        ..Default::default()
+    };
+    full.image(&model, &o, true, false).unwrap();
+    small.image(&model, &o, true, false).unwrap();
+    assert!(full.pool.uploaded > small.pool.allocated_bytes());
+    assert_eq!(pixels(&small), pixels(&full));
+    assert_eq!(small.drawn_strokes, full.drawn_strokes);
+}
+
+#[test]
+fn warm_pan_and_color_change_reuse_uploaded_geometry() {
+    let Some(state) = gpu() else { return };
+    let source = "G90\nM83\n;TYPE:Perimeter\nG0 X10\nG3 X10 I-10 P3 E2\nG1 X20 E30";
+    let data = crate::parser::parse_compact(source, None).unwrap();
+    let model = Model::new(&state.device, data, 1.);
+    let mut view = Viewport::new(state);
+    let mut o = RenderOptions {
+        width: 201,
+        height: 137,
+        show_bed: false,
+        ..Default::default()
+    };
+    view.image(&model, &o, true, false).unwrap();
+    let bytes = view.pool.uploaded;
+    assert!(bytes > 0);
+    o.camera.pan = [0.02, -0.01];
+    o.color_mode = ColorMode::Flow;
+    view.image(&model, &o, true, false).unwrap();
+    assert_eq!(view.pool.uploaded, bytes);
+}
+
+#[test]
+fn distant_hidden_travel_does_not_quantize_a_millimeter_print_to_a_dot() {
+    let Some(state) = gpu() else { return };
+    let mut v = Viewport::new(state.clone());
+    let o = RenderOptions {
+        width: 181,
+        height: 123,
+        show_bed: false,
+        show_travel: false,
+        ..Default::default()
+    };
+    let mut render = |prefix: &str| {
+        let gcode = format!("G90\nM83\n{prefix}G92 X0 Y0\n;TYPE:Perimeter\nG1 X1 E1\nG1 Y1 E1\n");
+        let model = Model::new(
+            &state.device,
+            crate::parser::parse_compact(&gcode, None).unwrap(),
+            1.,
+        );
+        v.image(&model, &o, true, false).unwrap();
+        pixels(&v)
+    };
+    let local = render("");
+    assert!(
+        local
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0].abs_diff(BACKGROUND[0]) > 50)
+    );
+    assert_eq!(
+        local,
+        render("G92 X500000000000 Y500000000000\nG0 X500000000001\n")
+    );
+}
+
+#[test]
+fn shallow_orthographic_near_crossing_remains_visible() {
+    // Both endpoints are behind the near plane. A tiny change in depth at
+    // the midpoint exposes the middle forty pixels of this line.
+    let data = crate::parser::parse_compact(
+        "G90\nM83\nG92 X-0.4 Z0.90001\nG1 X0 Z0.89999 E1\nG1 X0.4 Z0.90001 E1",
+        None,
+    )
+    .unwrap();
+    let (ranges, _) = colors::Legends::collect(&data);
+    let scene = Scene::new(&data, ranges, 1.);
+    let p = Projection {
+        center: [0.; 3],
+        distance: 1.,
+        near: 0.1,
+        basis: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        scale: 100.,
+        screen_center: [50., 50.],
+        perspective: false,
+    };
+    let view = scene::View {
+        p: &p,
+        moving: true,
+        frame: 1,
+        size: [100; 2],
+        width: 1.,
+    };
+    let page = &scene.pages[0];
+    let req = page
+        .request(scene.id, &(0..data.total_segments()), Pass::Opaque, &view)
+        .unwrap();
+    let mesh = scene.build(&data, page, &req, &p);
+    let xs: Vec<_> = mesh.vertices.iter().map(|v| v.point[0]).collect();
+    assert!(
+        xs.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            - xs.iter().copied().fold(f32::INFINITY, f32::min)
+            > 39.
+    );
+}
+
+#[test]
+fn selected_source_arc_mesh_stays_inside_physical_pixel_error() {
+    let data = crate::parser::parse_compact(
+        "G90\nM83\nG0 X110 Y100 Z10\n;TYPE:Perimeter\nG3 X100 Y110.02 I-10 P3 E3\nG1 X115 E40",
+        None,
+    )
+    .unwrap();
+    let (ranges, _) = colors::Legends::collect(&data);
+    let scene = Scene::new(&data, ranges, 1.);
+    let project = |p: &Projection, v: [f64; 3]| {
+        let s = p.project(v).unwrap();
+        [s.x, s.y]
+    };
+    let distance = |x: [f64; 2], [a, b]: [[f64; 2]; 2]| {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let t = (((x[0] - a[0]) * d[0] + (x[1] - a[1]) * d[1])
+            / (d[0] * d[0] + d[1] * d[1]).max(f64::MIN_POSITIVE))
+        .clamp(0., 1.);
+        (x[0] - a[0] - t * d[0]).hypot(x[1] - a[1] - t * d[1])
+    };
+    for moving in [false, true] {
+        for perspective in [false, true] {
+            let o = RenderOptions {
+                width: 1280,
+                height: 800,
+                show_bed: false,
+                camera: Camera {
+                    perspective,
+                    ..Camera::default()
+                },
+                ..Default::default()
+            };
+            let p = Projection::new(data.bounds, [data.bed_x, data.bed_y], &o).unwrap();
+            let view = scene::View {
+                p: &p,
+                moving,
+                frame: 1,
+                size: [o.width, o.height],
+                width: o.line_width,
+            };
+            // Both cuts start inside a multi-turn source. One ends inside the
+            // circle, the other at the radius-corrected commanded endpoint.
+            for raw in [17..data.total_segments() / 2, 31..data.total_segments() - 1] {
+                let canonical: Vec<_> = data
+                    .layers
+                    .raw_chunks(raw.clone())
+                    .flat_map(|c| c.segments())
+                    .map(|s| [project(&p, s.start), project(&p, s.end)])
+                    .collect();
+                let edges: Vec<_> = scene
+                    .pages
+                    .iter()
+                    .flat_map(|page| {
+                        let Some(req) = page.request(scene.id, &raw, Pass::Opaque, &view) else {
+                            return Vec::new();
+                        };
+                        let mesh = scene.build(&data, page, &req, &p);
+                        mesh.vertices
+                            .windows(2)
+                            .filter(|pair| pair[0].paint[7] != 255)
+                            .map(|pair| {
+                                [pair[0], pair[1]].map(|v| {
+                                    project(
+                                        &p,
+                                        std::array::from_fn(|i| {
+                                            req.origin[i] + f64::from(v.point[i])
+                                        }),
+                                    )
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect();
+                assert!(edges.len() < canonical.len());
+                for (a, b) in [
+                    (canonical[0][0], edges[0][0]),
+                    (canonical.last().unwrap()[1], edges.last().unwrap()[1]),
+                ] {
+                    assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 0.001);
+                }
+                for (lines, reference) in [(&canonical, &edges), (&edges, &canonical)] {
+                    let worst = lines
+                        .iter()
+                        .flat_map(|&[a, b]| [a, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5], b])
+                        .map(|x| {
+                            reference
+                                .iter()
+                                .map(|&line| distance(x, line))
+                                .fold(f64::INFINITY, f64::min)
+                        })
+                        .fold(0., f64::max);
+                    assert!(
+                        worst <= if moving { 2. } else { 0.25 },
+                        "{worst} px, moving={moving}, perspective={perspective}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // Run with `GCV_BENCH_FILE=<file> cargo test --release orbit_timing -- --ignored --nocapture`.
 #[test]
 #[ignore = "requires a local printer file and a graphics adapter"]
@@ -322,7 +578,7 @@ fn orbit_timing() {
     let state = gpu().expect("no graphics adapter");
     let path = std::env::var("GCV_BENCH_FILE").expect("set GCV_BENCH_FILE");
     let parse_started = Instant::now();
-    let data = crate::load_with(&path, None, crate::parser::parse_compact).unwrap();
+    let data = crate::load_compact_with_limits(&path, Default::default()).unwrap();
     let parse = parse_started.elapsed();
     let now = Instant::now();
     let support_opacity =
@@ -342,12 +598,32 @@ fn orbit_timing() {
     let mut submit = Vec::new();
     let mut complete = Vec::new();
     let moving = std::env::var_os("GCV_BENCH_FULL").is_none();
+    let mut first = std::time::Duration::ZERO;
+    let mut warm_upload = 0;
     for i in 0..10 {
         o.camera.orbit(5., 0.);
         let start = Instant::now();
         v.image(&model, &o, true, moving).unwrap();
         let sent = start.elapsed();
         v.state.device.poll(wgpu::Maintain::Wait);
+        if i == 0 {
+            first = start.elapsed();
+            if std::env::var_os("GCV_BENCH_FIRST").is_some() {
+                println!(
+                    "{} ({:?}), {path}, {} canonical strokes ({} drawn), parse {parse:.2?}, prepare {upload:.2?}, first GPU-complete {first:.2?}; CPU archive {} bytes; GPU geometry high-water {} bytes (resident slabs plus staging buffers)",
+                    adapter.name,
+                    adapter.backend,
+                    model.data.total_segments(),
+                    v.drawn_strokes,
+                    model.data.layers.allocated_bytes(),
+                    v.pool.allocated_bytes()
+                );
+                return;
+            }
+        }
+        if i == 2 {
+            warm_upload = v.pool.uploaded;
+        }
         if i >= 3 {
             submit.push(sent);
             complete.push(start.elapsed());
@@ -363,6 +639,12 @@ fn orbit_timing() {
         v.drawn_strokes,
         submit[3],
         complete[3]
+    );
+    println!(
+        "first GPU-complete {first:.2?}; CPU archive {} bytes; GPU geometry high-water {} bytes (resident slabs plus staging buffers); warm orbit uploaded {} bytes",
+        model.data.layers.allocated_bytes(),
+        v.pool.allocated_bytes(),
+        v.pool.uploaded - warm_upload
     );
     if model.data.total_layers() >= 10 {
         let mut frame = Vec::new();

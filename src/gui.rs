@@ -23,6 +23,7 @@ enum Event {
 
 pub struct Gcv {
     model: Box<Model>,
+    limits: crate::parser::ParseLimits,
     viewport: Viewport,
     filename: PathBuf,
     input_path: String,
@@ -48,7 +49,14 @@ impl Gcv {
         options: RenderOptions,
         render_scale: f32,
     ) -> Self {
-        Self::from_print(gpu, data.into(), filename, options, render_scale)
+        Self::from_print(
+            gpu,
+            data.into(),
+            filename,
+            options,
+            render_scale,
+            Default::default(),
+        )
     }
 
     fn from_print(
@@ -57,6 +65,7 @@ impl Gcv {
         filename: PathBuf,
         mut options: RenderOptions,
         render_scale: f32,
+        limits: crate::parser::ParseLimits,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::channel();
         let export_size = [options.width, options.height];
@@ -68,6 +77,7 @@ impl Gcv {
                 .unwrap_or_else(|| data.total_layers().saturating_sub(1)),
         );
         Self {
+            limits,
             model: Box::new(Model::new(&gpu.device, data, options.support_opacity)),
             viewport: Viewport::new(gpu),
             input_path: filename.to_string_lossy().into_owned(),
@@ -109,8 +119,9 @@ impl Gcv {
         let sender = self.events_tx.clone();
         let repaint = ctx.clone();
         let opacity = self.options.support_opacity;
+        let limits = self.limits;
         std::thread::spawn(move || {
-            let result = crate::load_with(&path, None, crate::parser::parse_compact)
+            let result = crate::load_compact_with_limits(&path, limits)
                 .map(|data| Box::new(Model::new(&device, data, opacity)))
                 .map_err(|e| e.to_string());
             let _ = sender.send(Event::Loaded(path, result));
@@ -132,6 +143,7 @@ impl Gcv {
         if self.single_layer {
             options.layer_min = options.layer_max.unwrap_or(0);
         }
+        let colors = self.model.export_colors(&options);
         let name = self
             .filename
             .file_stem()
@@ -142,8 +154,8 @@ impl Gcv {
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<PathBuf, String> {
-                let frame =
-                    renderer::render_detailed(&data, &options).map_err(|e| e.to_string())?;
+                let frame = renderer::render_detailed_with_colors(&data, &options, colors)
+                    .map_err(|e| e.to_string())?;
                 let base = if name.is_empty() { "gcode" } else { &name };
                 for suffix in 0..10_000 {
                     let path = PathBuf::from(if suffix == 0 {
@@ -511,14 +523,22 @@ pub fn run_app(
     options: RenderOptions,
     render_scale: f32,
 ) -> eframe::Result {
-    run_print(data.into(), filename, options, render_scale)
+    run_compact(
+        data.into(),
+        filename,
+        options,
+        render_scale,
+        Default::default(),
+    )
 }
 
-pub(crate) fn run_print(
-    data: DetailedPrint,
+/// Open a compact print in the viewer. Subsequent file opens use the same limits.
+pub fn run_compact(
+    data: crate::CompactPrint,
     filename: PathBuf,
     options: RenderOptions,
     render_scale: f32,
+    limits: crate::parser::ParseLimits,
 ) -> eframe::Result {
     let title = format!(
         "gcv — {}",
@@ -542,6 +562,7 @@ pub(crate) fn run_print(
                 filename,
                 options,
                 render_scale,
+                limits,
             )))
         }),
     )

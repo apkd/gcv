@@ -209,6 +209,57 @@ fn all_presets_and_color_modes_export_valid_images() {
 }
 
 #[test]
+fn selecting_the_entire_print_does_not_reframe_an_arc() {
+    let temp = TempDir::new();
+    let file = temp.join("circle.gcode");
+    let png = temp.join("circle.png");
+    std::fs::write(&file, "M83\nG0 X100 Y100\n;TYPE:Perimeter\nG2 I100 E100\n").unwrap();
+    let bounds = |selection: &[&str]| {
+        let mut args = vec![
+            file.to_str().unwrap(),
+            "-e",
+            png.to_str().unwrap(),
+            "-r",
+            "640x480",
+            "--no-bed",
+            "--no-legend",
+            "--orthographic",
+        ];
+        args.extend_from_slice(selection);
+        let result = run(&args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let image = image::open(&png).unwrap().to_rgb8();
+        let mut lo = [image.width(), image.height()];
+        let mut hi = [0; 2];
+        for (x, y, px) in image.enumerate_pixels() {
+            if px
+                .0
+                .iter()
+                .zip(gcv::colors::BACKGROUND)
+                .any(|(&c, b)| c.abs_diff(b) > 16)
+            {
+                lo = [lo[0].min(x), lo[1].min(y)];
+                hi = [hi[0].max(x), hi[1].max(y)];
+            }
+        }
+        assert!(lo[0] < hi[0] && lo[1] < hi[1]);
+        [lo[0], lo[1], hi[0], hi[1]]
+    };
+    let full = bounds(&[]);
+    let selected = bounds(&["--layer", "0"]);
+    assert!(
+        full.into_iter()
+            .zip(selected)
+            .all(|(a, b)| a.abs_diff(b) <= 1),
+        "whole-print bounds {full:?} differ from sole layer {selected:?}"
+    );
+}
+
+#[test]
 fn stats_are_json_and_binary_magic_beats_extension() {
     let temp = TempDir::new();
     let disguised = temp.join("binary.txt");
@@ -237,6 +288,35 @@ fn stats_are_json_and_binary_magic_beats_extension() {
         segments
     );
     assert!(stats["diagnostics"].is_array());
+}
+
+#[test]
+fn logical_budget_applies_before_stats_or_any_export_is_written() {
+    let temp = TempDir::new();
+    let input = temp.join("budget.gcode");
+    let output = temp.join("preview.png");
+    std::fs::write(&input, "G0 X10\nG3 I-10 E1\n").unwrap();
+    let file = input.to_str().unwrap();
+    let png = output.to_str().unwrap();
+    for mode in [
+        vec!["--stats"],
+        vec!["-e", png],
+        vec!["-e", png, "--color-mode", "flow"],
+    ] {
+        let mut args = vec![file, "--max-segments", "2"];
+        args.extend(mode);
+        let result = run(&args);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(!output.exists());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("line 2"));
+    }
+    let result = run(&[file, "--stats", "--max-segments", "1000"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 #[test]
